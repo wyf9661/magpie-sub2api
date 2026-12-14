@@ -1,0 +1,808 @@
+// Sub2API core lane for Magpie. No persistence, UI, or model-provider API-key logic.
+export const ID = 'sub2api';
+const LOGIN_PATH = '/api/v1/auth/login', REFRESH_PATH = '/api/v1/auth/refresh', ME_PATH = '/api/v1/auth/me';
+const CHECKIN_STATUS_PATH = '/api/v1/redeem/checkin/status', CHECKIN_PATH = '/api/v1/redeem/checkin';
+const KEYS_PATH = '/api/v1/keys', GROUPS_PATH = '/api/v1/groups/available';
+const CRED_FIELDS = ['site', 'email', 'username', 'password', 'accessToken', 'refreshToken', 'expiresAt'];
+const DEFAULT_TIMEOUT = 10_000, CHECKIN_BUDGET = 24_000, USAGE_BUDGET = 24_000, KEYS_BUDGET = 20_000;
+const GROUPS_BUDGET = 15_000, MUTATION_BUDGET = 20_000;
+const MAX_BODY = 2 * 1024 * 1024, KEYS_PAGE_SIZE = 100, KEYS_MAX_PAGES = 10;
+export const MAX_SAVED_KEYS = 32;
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const nonEmpty = (v) => typeof v === 'string' && v.length > 0;
+export class ApiError extends Error {
+  constructor(code, message, info = {}) {
+    super(message); this.name = 'ApiError'; this.code = typeof code === 'string' ? code : 'api_error';
+    if (Number.isInteger(info.status)) this.status = info.status;
+    if (Number.isInteger(info.serverCode)) this.serverCode = info.serverCode;
+    if (typeof info.reason === 'string') this.reason = info.reason;
+    this.retryable = info.retryable ?? (this.code === 'network' || this.code === 'timeout' || this.status >= 500 ||
+      this.status === 429 || this.reason === 'rate_limit' || this.reason === 'server_error');
+  }
+}
+const badSite = () => { throw new ApiError('invalid_site', 'The site URL is invalid.', { reason: 'invalid_site' }); };
+const badPath = () => { throw new ApiError('invalid_path', 'The request path is invalid.', { reason: 'invalid_path' }); };
+const badToken = (reason = 'malformed') => { throw new ApiError('invalid_response', 'The server returned an invalid session.', { status: 200, reason }); };
+export function apiBase(site) {
+  return `${normalizeSite(site)}/v1`;
+}
+
+export function normalizeSite(value) {
+  if (typeof value !== 'string') badSite();
+  const raw = value.trim();
+  if (!raw || raw.length > 2048 || /[\u0000-\u0020\u007f\\?#]/.test(raw)) badSite();
+  let parsed; try { parsed = new URL(raw); } catch { badSite(); }
+  if (parsed.username || parsed.password) badSite();
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback(parsed.hostname))) badSite();
+  const rest = raw.slice(raw.indexOf('://') + 3), slashAt = rest.indexOf('/');
+  const authority = slashAt < 0 ? rest : rest.slice(0, slashAt), rawPath = slashAt < 0 ? '' : rest.slice(slashAt);
+  if (authority.includes('@') || rawPath.includes('//') || rawPath.includes('%')) badSite();
+  for (const segment of rawPath.split('/').slice(1)) if (segment === '.' || segment === '..') badSite();
+  const path = (parsed.pathname === '/' ? '' : parsed.pathname).replace(/\/+$/, '');
+  if (/(?:^|\/)(?:api\/)?v1$/i.test(path)) badSite();
+  return parsed.origin + path;
+}
+function isLoopback(hostname) {
+  const host = String(hostname).toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+function safePath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.includes('//') ||
+      path.length > 2048 || /[\\?#%\u0000-\u001f\u007f]/.test(path) || !/^\/[A-Za-z0-9._~\/-]*$/.test(path)) badPath();
+  for (const segment of path.split('/').slice(1)) if (segment === '.' || segment === '..') badPath();
+  return path;
+}
+function endpoint(site, path) {
+  const canonical = normalizeSite(site), safe = safePath(path);
+  const base = new URL(canonical), full = new URL(canonical + safe);
+  const prefix = base.pathname === '/' ? '' : base.pathname;
+  if (full.origin !== base.origin || full.pathname !== prefix + safe || full.search || full.hash) badPath();
+  return { url: full, base, prefix };
+}
+function responseInScope(response, base, prefix) {
+  if (!nonEmpty(response.url)) return true;
+  try {
+    const url = new URL(response.url);
+    return url.origin === base.origin && (!prefix || url.pathname === prefix || url.pathname.startsWith(prefix + '/'));
+  } catch { return false; }
+}
+function querySuffix(query) {
+  if (query === undefined) return '';
+  if (!isObject(query)) throw new ApiError('invalid_query', 'The request query is invalid.', { reason: 'invalid_query' });
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || typeof value !== 'number' ||
+        !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+      throw new ApiError('invalid_query', 'The request query is invalid.', { reason: 'invalid_query' });
+    }
+    params.set(key, String(value));
+  }
+  const text = params.toString();
+  return text ? `?${text}` : '';
+}
+
+const HTTP_REASONS = { 400: 'bad_request', 401: 'unauthorized', 403: 'forbidden', 404: 'unsupported', 405: 'unsupported', 409: 'conflict', 429: 'rate_limit' };
+const httpReason = (status) => HTTP_REASONS[status] ?? (status >= 500 ? 'server_error' : undefined);
+function httpMessage(status, reason) {
+  if (status === 401 || reason === 'credentials') return 'Authentication was rejected.';
+  if (status === 403 || reason === 'forbidden') return 'Access was denied.';
+  if (status === 404 || status === 405 || reason === 'unsupported') return 'The requested endpoint is not supported.';
+  if (status === 409 || reason === 'already_done') return 'The request conflicts with the current account state.';
+  if (status === 429 || reason === 'rate_limit') return 'Too many requests; try again later.';
+  if (status >= 500 || reason === 'server_error') return 'The server returned an error.';
+  return 'The server rejected the request.';
+}
+const SERVER_REASONS = new Map([
+  ['DAILY_CHECKIN_ALREADY_DONE', 'already_done'], ['DAILY_CHECKIN_DISABLED', 'disabled'], ['DAILY_CHECKIN_ROLE_FORBIDDEN', 'forbidden'],
+  ['CAPTCHA', 'captcha'], ['CAPTCHA_REQUIRED', 'captcha'], ['INVALID_CAPTCHA', 'captcha'], ['CAPTCHA_INVALID', 'captcha'], ['CAPTCHA_FAILED', 'captcha'],
+  ['TWO_FACTOR_REQUIRED', 'two_factor'], ['2FA_REQUIRED', 'two_factor'], ['TOTP_REQUIRED', 'two_factor'],
+  ['RATE_LIMITED', 'rate_limit'], ['RATE_LIMIT_EXCEEDED', 'rate_limit'], ['TOO_MANY_REQUESTS', 'rate_limit'], ['TOO_MANY_ATTEMPTS', 'rate_limit'],
+  ['INVALID_CREDENTIALS', 'credentials'], ['INVALID_CREDENTIAL', 'credentials'], ['INVALID_PASSWORD', 'credentials'], ['UNAUTHORIZED', 'credentials'],
+  ['LOGIN_FAILED', 'credentials'], ['INVALID_REFRESH_TOKEN', 'credentials'], ['REFRESH_TOKEN_INVALID', 'credentials'], ['REFRESH_TOKEN_EXPIRED', 'credentials'],
+  ['TOKEN_EXPIRED', 'credentials'], ['INVALID_TOKEN', 'credentials'],
+  ['ACCOUNT_DISABLED', 'disabled'], ['USER_DISABLED', 'disabled'], ['DISABLED', 'disabled'],
+  ['FORBIDDEN', 'forbidden'], ['PERMISSION_DENIED', 'forbidden'], ['NOT_ALLOWED', 'forbidden'],
+  ['NOT_FOUND', 'unsupported'], ['METHOD_NOT_ALLOWED', 'unsupported'], ['UNSUPPORTED', 'unsupported'], ['NOT_IMPLEMENTED', 'unsupported'],
+  ['INTERNAL_ERROR', 'server_error'], ['SERVER_ERROR', 'server_error']
+]);
+
+function classifyServerText(value) {
+  if (typeof value !== 'string' || !value || value.length > 256) return undefined;
+  const text = value.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  return SERVER_REASONS.get(text);
+}
+function serverReason(body) {
+  if (!isObject(body)) return undefined;
+  const data = isObject(body.data) ? body.data : {};
+  for (const candidate of [body.reason, body.error, body.message, body.msg, body.code, data.reason, data.error, data.message, data.msg, data.code]) {
+    const reason = classifyServerText(candidate);
+    if (reason) return reason;
+  }
+  return undefined;
+}
+function parseJson(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  try { const value = JSON.parse(text); return isObject(value) ? value : null; } catch { return null; }
+}
+function transportError(error, timedOut, callerAborted) {
+  if (error instanceof ApiError) return error;
+  const name = error && typeof error.name === 'string' ? error.name : '';
+  const message = error && typeof error.message === 'string' ? error.message.toLowerCase() : '';
+  if (timedOut || name === 'TimeoutError') return new ApiError('timeout', 'The request timed out.', { reason: 'timeout' });
+  if (callerAborted || name === 'AbortError') return new ApiError('aborted', 'The request was cancelled.', { reason: 'aborted' });
+  if (message.includes('redirect')) return new ApiError('redirect', 'The server attempted an unexpected redirect.', { reason: 'redirect' });
+  return new ApiError('network', 'The network request failed.', { reason: 'network' });
+}
+const tooLarge = () => new ApiError('body_too_large', 'The server response was too large.', { reason: 'body_too_large' });
+
+function withBudget(signal, ms) {
+  if (typeof AbortSignal?.timeout === 'function' && typeof AbortSignal?.any === 'function') {
+    const timeout = AbortSignal.timeout(ms);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, ms); timer.unref?.();
+  return controller.signal;
+}
+async function readBoundedBody(response, onError, controller) {
+  const headerLength = response.headers?.get?.('content-length');
+  if (headerLength && Number(headerLength) > MAX_BODY) { controller.abort(); throw tooLarge(); }
+  const contentType = String(response.headers?.get?.('content-type') || '');
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader(), chunks = []; let total = 0;
+    try {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        const chunk = next.value instanceof Uint8Array ? next.value : new Uint8Array(next.value || []);
+        total += chunk.byteLength;
+        if (total > MAX_BODY) { try { await reader.cancel(); } catch {} throw tooLarge(); }
+        chunks.push(chunk);
+      }
+    } catch (error) {
+      throw error instanceof ApiError ? error : onError(error);
+    } finally { try { reader.releaseLock?.(); } catch {} }
+    const bytes = new Uint8Array(total); let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return { text: new TextDecoder().decode(bytes), contentType };
+  }
+  if (typeof response.text === 'function') {
+    let text; try { text = await response.text(); } catch (error) { throw onError(error); }
+    if (typeof text === 'string' && new TextEncoder().encode(text).byteLength > MAX_BODY) throw tooLarge();
+    return { text: typeof text === 'string' ? text : '', contentType };
+  }
+  return { text: '', contentType };
+}
+export async function request(site, path, opts = {}) {
+  const { url, base, prefix } = endpoint(site, path);
+  if (opts.format !== undefined && opts.format !== 'openai') throw new ApiError('invalid_format', 'The response format is not supported.', { reason: 'invalid_format' });
+  url.search = querySuffix(opts.query);
+  const method = String(opts.method || 'GET').toUpperCase();
+  if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) throw new ApiError('invalid_method', 'The request method is not supported.', { reason: 'invalid_method' });
+  const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== 'function') throw new ApiError('internal_error', 'The network client is unavailable.');
+  const headers = { accept: 'application/json' };
+  if (opts.token !== undefined && opts.token !== null) {
+    if (!nonEmpty(opts.token)) throw new ApiError('invalid_token', 'The access token is invalid.', { reason: 'invalid_token' });
+    headers.authorization = `Bearer ${opts.token}`;
+  }
+  let body;
+  if (opts.body !== undefined) {
+    headers['content-type'] = 'application/json';
+    try { body = JSON.stringify(opts.body); } catch { throw new ApiError('invalid_input', 'The request body is invalid.', { reason: 'invalid_input' }); }
+  }
+  const controller = new AbortController();
+  let timedOut = false, callerAborted = Boolean(opts.signal?.aborted);
+  const onAbort = () => { callerAborted = true; controller.abort(); };
+  if (opts.signal && !opts.signal.aborted) opts.signal.addEventListener('abort', onAbort, { once: true });
+  const timeout = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
+  const cleanup = () => { clearTimeout(timer); if (opts.signal) opts.signal.removeEventListener('abort', onAbort); };
+  try {
+    if (callerAborted) throw new ApiError('aborted', 'The request was cancelled.', { reason: 'aborted' });
+    let response;
+    try { response = await fetchImpl(url.href, { method, headers, body, redirect: 'error', signal: controller.signal }); }
+    catch (error) { throw transportError(error, timedOut, callerAborted); }
+    if (!response || typeof response !== 'object') throw new ApiError('invalid_response', 'The server returned an invalid response.', { reason: 'malformed' });
+    if (response.redirected === true || response.type === 'opaqueredirect' || !responseInScope(response, base, prefix)) {
+      throw new ApiError('redirect', 'The server attempted an unexpected redirect.', { reason: 'redirect' });
+    }
+    const { text, contentType } = await readBoundedBody(response, (error) => transportError(error, timedOut, callerAborted), controller);
+    const status = Number.isInteger(response.status) ? response.status : 0;
+    if (status < 200 || status >= 300) {
+      const parsed = parseJson(text), reason = (parsed && serverReason(parsed)) || httpReason(status);
+      const serverCode = Number.isInteger(parsed?.code) ? parsed.code : undefined;
+      throw new ApiError('http_error', httpMessage(status, reason), { status, reason, serverCode });
+    }
+    if (opts.allowEmpty === true && (status === 204 || !text.trim())) return null;
+    if (/html/i.test(contentType)) throw new ApiError('invalid_response', 'The server returned an unsupported response.', { status, reason: 'unsupported' });
+    const parsed = parseJson(text);
+    if (!parsed) throw new ApiError('invalid_response', 'The server returned an invalid response.', { status, reason: 'malformed' });
+    const serverCode = Number.isInteger(parsed.code) ? parsed.code : undefined;
+    if (opts.format === 'openai') {
+      if (Object.hasOwn(parsed, 'code') && parsed.code !== 0) throw new ApiError('api_error', 'The server rejected the request.', { status, serverCode, reason: serverReason(parsed) || 'rejected' });
+      if (parsed.object !== 'list' || !Array.isArray(parsed.data)) {
+        throw new ApiError('invalid_response', 'The server returned an invalid model list.', { status, reason: 'malformed' });
+      }
+      return parsed.data;
+    }
+    if (parsed.code !== 0) throw new ApiError('api_error', 'The server rejected the request.', { status, serverCode, reason: serverReason(parsed) || 'rejected' });
+    return parsed.data;
+  } finally { cleanup(); }
+}
+function authFailure(error) {
+  const err = error instanceof ApiError ? error : new ApiError('transient', 'Sign-in could not be completed.', { reason: 'unknown' });
+  let reason = err.reason;
+  if (!reason && err.status === 401) reason = 'credentials';
+  if (!reason && err.status === 403) reason = 'forbidden';
+  if (!reason && err.status === 429) reason = 'rate_limit';
+  if (!reason && err.status >= 500) reason = 'server_error';
+  if (reason === 'unauthorized') reason = 'credentials';
+  const map = {
+    credentials: ['credentials', 'Email or password was rejected.'], captcha: ['captcha_required', 'Sign-in requires a captcha; complete it in a browser and retry.'],
+    two_factor: ['two_factor_required', 'Sign-in requires two-factor authentication, which is not supported here.'], rate_limit: ['rate_limited', 'Too many requests; try again later.'],
+    disabled: ['disabled', 'This account is disabled on the server.'], forbidden: ['sign_in_rejected', 'The server rejected sign-in for this account.'],
+    unsupported: ['unsupported', 'The server does not support this endpoint.'], server_error: ['transient', 'The server is temporarily unavailable; try again later.'],
+    bad_request: ['sign_in_rejected', 'The server rejected the sign-in request.']
+  };
+  if (map[reason]) return new ApiError(map[reason][0], map[reason][1], { status: err.status, reason });
+  if (err.status >= 500 || ['network', 'timeout', 'aborted', 'redirect'].includes(err.code)) return new ApiError('transient', 'Sign-in failed due to a temporary server or network problem.', { status: err.status, reason: 'transient' });
+  return new ApiError('sign_in_rejected', 'The server rejected sign-in.', { status: err.status, reason: 'rejected' });
+}
+function parseTokenData(data) {
+  if (!isObject(data)) badToken();
+  if (data.requires_2fa || data.requires_totp || data.two_factor_required) throw new ApiError('two_factor_required', 'Sign-in requires two-factor authentication, which is not supported here.', { status: 200, reason: 'two_factor' });
+  if (data.requires_captcha || data.captcha_required) throw new ApiError('captcha_required', 'Sign-in requires a captcha; complete it in a browser and retry.', { status: 200, reason: 'captcha' });
+  if (!nonEmpty(data.access_token)) badToken('missing_token');
+  if (data.token_type != null && (typeof data.token_type !== 'string' || data.token_type.toLowerCase() !== 'bearer')) badToken('token_type');
+  let expiresAt;
+  if (typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 0) expiresAt = Date.now() + Math.round(data.expires_in * 1000);
+  return { accessToken: data.access_token, refreshToken: nonEmpty(data.refresh_token) ? data.refresh_token : undefined, expiresAt };
+}
+export async function login(site, email, password, opts = {}) {
+  const canonical = normalizeSite(site);
+  if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || password.length === 0) throw new ApiError('invalid_input', 'Email and password are required.', { reason: 'invalid_input' });
+  let data;
+  try { data = await request(canonical, LOGIN_PATH, { fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: 'POST', body: { email, password } }); }
+  catch (error) { throw authFailure(error); }
+  const tokens = parseTokenData(data), user = isObject(data?.user) ? data.user : {};
+  return { type: 'api', key: '', metadata: { site: canonical, email, ...(nonEmpty(user.username) ? { username: user.username } : {}), password, accessToken: tokens.accessToken,
+    ...(tokens.refreshToken !== undefined ? { refreshToken: tokens.refreshToken } : {}), ...(tokens.expiresAt !== undefined ? { expiresAt: tokens.expiresAt } : {}) } };
+}
+export function authField(auth, key) {
+  const source = isObject(auth) ? auth : {}, metadata = isObject(source.metadata) ? source.metadata : {};
+  return own(metadata, key) && metadata[key] !== undefined && metadata[key] !== null ? metadata[key] : source[key];
+}
+
+function credentials(auth) {
+  const loginEmail = authField(auth, 'loginEmail');
+  const fallbackEmail = authField(auth, 'email');
+  const siteField = authField(auth, 'site') || authField(auth, 'baseURL') || authField(auth, 'baseUrl') || authField(auth, 'url');
+  return { site: siteField, email: nonEmpty(loginEmail) ? loginEmail : fallbackEmail,
+    username: authField(auth, 'username'), password: authField(auth, 'password'),
+    accessToken: authField(auth, 'accessToken'), refreshToken: authField(auth, 'refreshToken'), expiresAt: authField(auth, 'expiresAt') };
+}
+function mergeAuth(auth, updates) {
+  const source = isObject(auth) ? auth : {}, result = { ...source }, nested = isObject(source.metadata);
+  const flat = !nested || CRED_FIELDS.some((key) => own(source, key));
+  if (nested) result.metadata = { ...source.metadata };
+  for (const [key, value] of Object.entries(updates)) {
+    if (value === undefined) { if (nested) delete result.metadata[key]; if (flat) delete result[key]; }
+    else { if (nested) result.metadata[key] = value; if (flat) result[key] = value; }
+  }
+  return result;
+}
+function timestamp(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+  if (typeof value !== 'string' || !value.trim()) return NaN;
+  if (/^\d+(?:\.\d+)?$/.test(value.trim())) return Number(value);
+  return Date.parse(value);
+}
+function usableToken(creds, now) {
+  if (!nonEmpty(creds.accessToken)) return false;
+  if (creds.expiresAt === undefined || creds.expiresAt === null) return true;
+  const expiry = timestamp(creds.expiresAt);
+  return Number.isFinite(expiry) && expiry > now;
+}
+function explicitlyInvalidRefresh(error) {
+  if (!(error instanceof ApiError)) return false;
+  if (error.status === 429 || error.status >= 500) return false;
+  if (['captcha', 'two_factor', 'rate_limit', 'disabled', 'forbidden', 'server_error'].includes(error.reason)) return false;
+  return error.status === 401 || error.reason === 'credentials';
+}
+async function refreshTokens(site, refreshToken, opts) {
+  const data = await request(site, REFRESH_PATH, { fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: 'POST', body: { refresh_token: refreshToken } });
+  return parseTokenData(data);
+}
+async function loginInto(auth, creds, site, opts) {
+  const record = await login(site, creds.email, creds.password, opts), metadata = record.metadata;
+  const previousEmail = authField(auth, 'email');
+  const updates = { site: metadata.site, email: nonEmpty(previousEmail) ? previousEmail : metadata.email, loginEmail: metadata.email,
+    password: metadata.password, accessToken: metadata.accessToken, refreshToken: metadata.refreshToken, expiresAt: metadata.expiresAt };
+  if (metadata.username !== undefined) updates.username = metadata.username;
+  return mergeAuth(auth, updates);
+}
+async function renewSession(auth, opts, force) {
+  const creds = credentials(auth);
+  if (!force && usableToken(creds, Date.now())) return auth;
+  const site = normalizeSite(creds.site);
+  if (nonEmpty(creds.refreshToken)) {
+    try {
+      const tokens = await refreshTokens(site, creds.refreshToken, opts);
+      return mergeAuth(auth, { accessToken: tokens.accessToken, expiresAt: tokens.expiresAt, ...(tokens.refreshToken !== undefined ? { refreshToken: tokens.refreshToken } : {}) });
+    } catch (error) {
+      if (explicitlyInvalidRefresh(error)) {
+        if (nonEmpty(creds.email) && typeof creds.password === 'string' && creds.password.length > 0) return loginInto(auth, creds, site, opts);
+        throw new ApiError('session_expired', 'Sign-in is required.', { status: error.status, reason: 'refresh_invalid' });
+      }
+      throw authFailure(error);
+    }
+  }
+  if (nonEmpty(creds.email) && typeof creds.password === 'string' && creds.password.length > 0) return loginInto(auth, creds, site, opts);
+  throw new ApiError('session_expired', 'Sign-in is required.', { reason: 'no_credentials' });
+}
+async function persist(save, auth) {
+  if (typeof save !== 'function') return;
+  try { await save(auth); } catch {}
+}
+export async function ensureSession(auth, opts = {}) {
+  const updated = await renewSession(auth, opts, false);
+  if (updated !== auth) await persist(opts.save, updated);
+  return updated;
+}
+function requestAuth(auth, path, opts) {
+  const creds = credentials(auth);
+  return request(creds.site, path, { token: creds.accessToken, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty });
+}
+export async function authenticatedRequest(auth, path, opts = {}) {
+  safePath(path);
+  let current = await ensureSession(auth, opts);
+  try { return { data: await requestAuth(current, path, opts), auth: current }; } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 401) throw error;
+    if (opts.noReplay === true) {
+      throw new ApiError('session_expired', 'Sign-in expired while changing API keys; sign in again.', { status: 401, reason: 'unauthorized' });
+    }
+    try { current = await renewSession(current, opts, true); } catch (renewError) {
+      if (renewError instanceof ApiError && renewError.code === 'session_expired') throw renewError;
+      throw authFailure(renewError);
+    }
+    await persist(opts.save, current);
+    try { return { data: await requestAuth(current, path, opts), auth: current }; } catch (retryError) {
+      if (retryError instanceof ApiError && retryError.status === 401) throw new ApiError('session_expired', 'Sign-in is required.', { status: 401, reason: 'unauthorized' });
+      throw retryError;
+    }
+  }
+}
+function safeKeyId(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value === 'string' && /^[A-Za-z0-9._-]{1,80}$/.test(value) && value !== '.' && value !== '..') return value;
+  return null;
+}
+function safeLabel(value, max = 80) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\b(?:sk|rk|pk|AIza|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9._-]{6,}/gi, '***')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+function keyName(value) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) {
+    throw new ApiError('invalid_key_name', 'The API key name is invalid.', { reason: 'invalid_key_name' });
+  }
+  return name;
+}
+function groupKeyId(value) {
+  const id = safeKeyId(value);
+  if (id === null) throw new ApiError('invalid_group', 'The group selection is invalid.', { reason: 'invalid_group' });
+  if (typeof id === 'string' && /^\d{1,15}$/.test(id) && Number.isSafeInteger(Number(id))) return Number(id);
+  return id;
+}
+function groupList(data) {
+  if (Array.isArray(data)) return data;
+  if (isObject(data)) {
+    for (const key of ['items', 'groups', 'list', 'data']) if (Array.isArray(data[key])) return data[key];
+  }
+  return null;
+}
+function groupValue(item) {
+  if (!isObject(item)) return null;
+  const id = safeKeyId(item.id);
+  if (id === null) return null;
+  const name = safeLabel(item.name, 80);
+  const platform = nonEmpty(item.platform) ? safeLabel(item.platform, 40) : undefined;
+  if (item.status !== undefined && item.status !== null) {
+    const status = typeof item.status === 'string' ? item.status.toLowerCase() : item.status;
+    if (status !== 'active' && status !== 1) return null;
+  }
+  return { id, name: name || `#${id}`, ...(platform ? { platform } : {}) };
+}
+
+function parseKeyItem(item) {
+  if (!isObject(item)) return null;
+  const id = safeKeyId(item.id);
+  if (id === null) return null;
+  const key = item.key;
+  const rawKey = typeof key === 'string' && key === key.trim() && key && !/\s|[*<>]/.test(key) && !/\.{3,}|…/.test(key)
+    ? key : null;
+  const statusRaw = item.status;
+  const status = typeof statusRaw === 'string' ? statusRaw.toLowerCase() : statusRaw;
+  const statusKnown = statusRaw !== undefined && statusRaw !== null;
+  const active = status === 'active' || status === 1;
+  const quota = typeof item.quota === 'number' && Number.isFinite(item.quota) && item.quota >= 0 ? item.quota : undefined;
+  const used = typeof item.quota_used === 'number' && Number.isFinite(item.quota_used) && item.quota_used >= 0 ? item.quota_used : undefined;
+  const hasExpiry = item.expires_at !== undefined && item.expires_at !== null;
+  const expiry = hasExpiry ? timestamp(item.expires_at) : undefined;
+  const expired = hasExpiry && (!Number.isFinite(expiry) || expiry <= Date.now());
+  const exhausted = quota !== undefined && quota > 0 && used !== undefined && used >= quota;
+  const group = isObject(item.group) ? item.group : {};
+  const groupId = safeKeyId(item.group_id) ?? safeKeyId(group.id);
+  const groupName = safeLabel(nonEmpty(group.name) ? group.name : item.group_name, 80);
+  const platform = nonEmpty(group.platform) ? safeLabel(group.platform, 40)
+    : nonEmpty(item.platform) ? safeLabel(item.platform, 40) : undefined;
+  const usable = Boolean(rawKey && active && !expired && !exhausted && quota !== undefined && used !== undefined);
+  const result = {
+    id, key: rawKey, name: safeLabel(item.name, 80), status, active, usable,
+    unlimited: quota === 0,
+    remaining: quota !== undefined && quota > 0 && used !== undefined ? quota - used : 0,
+    ...(groupId !== null ? { groupId } : {}),
+    ...(groupName ? { groupName } : {}),
+    ...(platform ? { platform } : {}),
+    ...(hasExpiry ? { expiresAt: item.expires_at } : {}),
+  };
+  // Why a parsed key is not usable, for callers that must tell an explicitly
+  // disabled/expired/exhausted key list from one whose raw keys were masked.
+  const unavailable = usable ? undefined
+    : statusKnown && !active ? 'inactive'
+    : expired ? 'expired'
+    : exhausted ? 'exhausted'
+    : !rawKey ? 'masked'
+    : 'unknown';
+  Object.defineProperty(result, 'unavailable', { value: unavailable, enumerable: false });
+  return result;
+}
+function compareKeys(a, b) {
+  if (a.unlimited !== b.unlimited) return a.unlimited ? -1 : 1;
+  if (!a.unlimited && a.remaining !== b.remaining) return b.remaining - a.remaining;
+  const an = Number(a.id), bn = Number(b.id);
+  if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
+  return String(a.id).localeCompare(String(b.id));
+}
+function compareKeyItems(a, b) {
+  if (a.usable !== b.usable) return a.usable ? -1 : 1;
+  return compareKeys(a, b);
+}
+
+function keysPage(data, expected) {
+  if (!isObject(data) || !Array.isArray(data.items)) return null;
+  const { total, page, page_size: pageSize, pages } = data;
+  if (!Number.isInteger(total) || total < 0 || !Number.isInteger(page) || page !== expected || page > pages) return null;
+  if (!Number.isInteger(pageSize) || pageSize < 1 || !Number.isInteger(pages) || pages < 1) return null;
+  if (data.items.length > pageSize) return null;
+  return { items: data.items, total, page, pageSize, pages };
+}
+
+function keysError(error) {
+  if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.reason === 'unsupported')) {
+    return new ApiError('keys_unsupported', 'Sub2API key listing is not supported by this server.', { status: error.status, reason: 'unsupported' });
+  }
+  if (error instanceof ApiError && (error.status === 401 || error.code === 'session_expired' || error.code === 'credentials')) {
+    return new ApiError('keys_unavailable', 'Sub2API sign-in expired while reading model keys.', { status: 401, reason: 'credentials' });
+  }
+  return new ApiError('keys_unavailable', 'Sub2API model API keys could not be read.', { status: error?.status, reason: 'keys_unavailable' });
+}
+
+export async function readKeyList(auth, opts = {}) {
+  const signal = withBudget(opts.signal, KEYS_BUDGET), scoped = { ...opts, signal };
+  let current = auth, first = null;
+  const items = [];
+  try {
+    for (let page = 1; page <= KEYS_MAX_PAGES; page++) {
+      const result = await authenticatedRequest(current, KEYS_PATH, { ...scoped, query: { page, page_size: KEYS_PAGE_SIZE } });
+      current = result.auth;
+      const meta = keysPage(result.data, page);
+      if (!meta) throw new ApiError('keys_unsupported', 'Sub2API returned an unsupported key list.', { reason: 'keys_unsupported' });
+      if (!first) {
+        first = meta;
+        if (meta.pages > KEYS_MAX_PAGES) throw new ApiError('keys_incomplete', 'Sub2API has too many key pages to read safely.', { reason: 'keys_incomplete' });
+      } else if (meta.total !== first.total || meta.pages !== first.pages || meta.pageSize !== first.pageSize) {
+        throw new ApiError('keys_incomplete', 'Sub2API key listing changed while it was read.', { reason: 'keys_incomplete' });
+      }
+      items.push(...meta.items);
+      if (page >= first.pages) break;
+    }
+  } catch (error) {
+    if (error instanceof ApiError && ['keys_unsupported', 'keys_incomplete'].includes(error.code)) throw error;
+    throw keysError(error);
+  }
+  if (!first || items.length !== first.total || first.pages > KEYS_MAX_PAGES) {
+    throw new ApiError('keys_incomplete', 'Sub2API key listing was incomplete.', { reason: 'keys_incomplete' });
+  }
+  const parsed = items.map(parseKeyItem).filter(Boolean);
+  const ids = new Set();
+  let duplicate = false;
+  for (const key of parsed) {
+    const id = String(key.id);
+    if (ids.has(id)) duplicate = true;
+    ids.add(id);
+  }
+  const keys = parsed.sort(compareKeyItems);
+  const result = { keys, auth: current, total: first.total };
+  Object.defineProperty(result, 'valid', { value: parsed.length === items.length && !duplicate, enumerable: false });
+  return result;
+}
+
+export async function readModelKey(auth, opts = {}) {
+  const { keys } = await readKeyList(auth, opts);
+  const valid = keys.filter((key) => key.usable);
+  if (!valid.length) {
+    throw new ApiError('no_valid_key', 'No usable Sub2API model API key was found; create or enable one on the site and try again.', { reason: 'no_valid_key' });
+  }
+  const selected = valid[0];
+  return { key: selected.key, id: selected.id, name: selected.name, ...(selected.platform ? { platform: selected.platform } : {}) };
+}
+
+function groupsError(error) {
+  if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.reason === 'unsupported')) {
+    return new ApiError('groups_unsupported', 'Sub2API group listing is not supported by this server.', { status: error.status, reason: 'unsupported' });
+  }
+  if (error instanceof ApiError && (error.status === 401 || error.code === 'session_expired' || error.code === 'credentials')) {
+    return new ApiError('groups_unavailable', 'Sub2API sign-in expired while reading groups.', { status: 401, reason: 'credentials' });
+  }
+  return new ApiError('groups_unavailable', 'Sub2API groups could not be read.', { status: error?.status, reason: 'groups_unavailable' });
+}
+
+export async function readAvailableGroups(auth, opts = {}) {
+  const signal = withBudget(opts.signal, GROUPS_BUDGET), scoped = { ...opts, signal };
+  let result;
+  try { result = await authenticatedRequest(auth, GROUPS_PATH, scoped); } catch (error) { throw groupsError(error); }
+  const list = groupList(result.data);
+  if (!list) throw new ApiError('groups_unsupported', 'Sub2API returned an unsupported group list.', { reason: 'groups_unsupported' });
+  const byId = new Map();
+  for (const item of list) {
+    const group = groupValue(item);
+    if (group && !byId.has(String(group.id))) byId.set(String(group.id), group);
+  }
+  const groups = [...byId.values()].sort((a, b) => {
+    const an = Number(a.id), bn = Number(b.id);
+    if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
+    return String(a.id).localeCompare(String(b.id));
+  });
+  return { groups, auth: result.auth };
+}
+
+export async function createApiKey(auth, input, opts = {}) {
+  const name = keyName(input?.name);
+  const groupId = groupKeyId(input?.groupId);
+  const signal = withBudget(opts.signal, MUTATION_BUDGET), scoped = { ...opts, signal };
+  const result = await authenticatedRequest(auth, KEYS_PATH, {
+    ...scoped, method: 'POST', body: { name, group_id: groupId }, allowEmpty: true, noReplay: true,
+  });
+  return { data: result.data, auth: result.auth, name, groupId };
+}
+
+export async function deleteApiKey(auth, id, opts = {}) {
+  const keyId = safeKeyId(id);
+  if (keyId === null) throw new ApiError('invalid_key_id', 'The selected API key is invalid.', { reason: 'invalid_key_id' });
+  const signal = withBudget(opts.signal, MUTATION_BUDGET), scoped = { ...opts, signal };
+  const result = await authenticatedRequest(auth, `${KEYS_PATH}/${String(keyId)}`, {
+    ...scoped, method: 'DELETE', allowEmpty: true, noReplay: true,
+  });
+  return { data: result.data, auth: result.auth };
+}
+
+export function isAmbiguousMutation(error) {
+  return ambiguousMutation(error);
+}
+
+export function savedApiKeys(auth, limit = MAX_SAVED_KEYS) {
+  const source = authField(auth, 'apiKeys');
+  const activeKey = typeof auth?.key === 'string' ? auth.key.trim() : '';
+  const validActiveKey = activeKey && !/\s|[*<>]/.test(activeKey) && !/\.{3,}|…/.test(activeKey);
+  const activeId = safeKeyId(authField(auth, 'apiKeyId'));
+  const activePlatform = authField(auth, 'apiPlatform');
+  const records = [];
+  if (Array.isArray(source)) {
+    for (const item of source) {
+      if (!isObject(item)) continue;
+      if (item.usable === false) continue;
+      const id = safeKeyId(item.id);
+      const key = typeof item.key === 'string' ? item.key.trim() : '';
+      if (id === null || !key || key !== item.key || /\s|[*<>]/.test(key) || /\.{3,}|…/.test(key)) continue;
+      if (item.expiresAt !== undefined && item.expiresAt !== null) {
+        const expiry = timestamp(item.expiresAt);
+        if (!Number.isFinite(expiry) || expiry <= Date.now()) continue;
+      }
+      if (item.unlimited === false && item.remaining === 0) continue;
+      const record = {
+        id, key,
+        usable: true,
+        active: activeId !== null && String(activeId) === String(id),
+        unlimited: item.unlimited === true,
+        remaining: typeof item.remaining === 'number' && Number.isFinite(item.remaining) && item.remaining > 0 ? item.remaining : 0,
+        ...(nonEmpty(item.platform) ? { platform: safeLabel(item.platform, 40) } : {}),
+        ...(safeKeyId(item.groupId) !== null ? { groupId: safeKeyId(item.groupId) } : {}),
+        ...(nonEmpty(item.groupName) ? { groupName: safeLabel(item.groupName, 80) } : {}),
+        ...(item.expiresAt !== undefined ? { expiresAt: item.expiresAt } : {}),
+      };
+      records.push(record);
+    }
+  }
+  if (!Array.isArray(source) && validActiveKey && !records.some((record) => record.key === activeKey)) {
+    records.unshift({
+      id: activeId ?? 'active', key: activeKey, name: '', active: true, usable: true, unlimited: true, remaining: 0,
+      ...(nonEmpty(activePlatform) ? { platform: safeLabel(activePlatform, 40) } : {}),
+    });
+  }
+  const seen = new Set(), unique = [];
+  for (const record of records) {
+    const idKey = String(record.id), keyKey = record.key;
+    if (seen.has(`id:${idKey}`) || seen.has(`key:${keyKey}`)) continue;
+    seen.add(`id:${idKey}`); seen.add(`key:${keyKey}`);
+    unique.push(record);
+    if (unique.length >= limit) break;
+  }
+  unique.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0) || compareKeys(a, b));
+  return unique;
+}
+
+export function savedKeyRecords(keys, activeId) {
+  const ordered = keys.slice().sort((a, b) => {
+    const aa = activeId !== undefined && String(activeId) === String(a.id) ? 1 : 0;
+    const bb = activeId !== undefined && String(activeId) === String(b.id) ? 1 : 0;
+    return bb - aa;
+  });
+  return ordered.slice(0, MAX_SAVED_KEYS).map((key) => ({
+    id: key.id, key: key.key,
+    ...(key.platform ? { platform: key.platform } : {}),
+    ...(key.groupId !== undefined ? { groupId: key.groupId } : {}),
+    ...(key.groupName ? { groupName: key.groupName } : {}),
+    unlimited: Boolean(key.unlimited), remaining: key.remaining,
+    ...(key.expiresAt !== undefined ? { expiresAt: key.expiresAt } : {}),
+    ...(activeId !== undefined && String(activeId) === String(key.id) ? { active: true } : {}),
+  }));
+}
+
+function checkinStatus(data) {
+  if (!isObject(data) || typeof data.enabled !== 'boolean' || typeof data.checked_in_today !== 'boolean') return null;
+  const min = data.reward_min, max = data.reward_max;
+  if (typeof min !== 'number' || !Number.isFinite(min) || min < 0) return null;
+  if (typeof max !== 'number' || !Number.isFinite(max) || max < min) return null;
+  return { ...data, doneFirst: false };
+}
+function siteCheckinStatus(data) {
+  if (!isObject(data) || typeof data.checked_in !== 'boolean') return null;
+  const reward = data.reward;
+  if (typeof reward !== 'number' || !Number.isFinite(reward) || reward < 0) return null;
+  return {
+    enabled: reward > 0,
+    checked_in_today: data.checked_in,
+    reward_amount: data.checked_in === true ? reward : undefined,
+    doneFirst: true
+  };
+}
+const creditValue = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+const withCredit = (result, credit) => credit === undefined ? result : { ...result, credit };
+const expiredSession = (error) => error instanceof ApiError &&
+  (error.code === 'session_expired' || error.code === 'credentials' || error.status === 401);
+function checkinFailure(error, phase) {
+  const err = error instanceof ApiError ? error : new ApiError('transient', 'Check-in failed.', { reason: 'unknown' });
+  if (expiredSession(err)) return { outcome: 'failed', message: 'Sign-in expired; update the account session.', signIn: 'expired' };
+  if (err.code === 'captcha_required' || err.reason === 'captcha') return { outcome: 'captcha', message: 'Check-in requires a captcha, which is not supported here.' };
+  if (err.code === 'two_factor_required' || err.reason === 'two_factor') return { outcome: 'failed', message: 'Two-factor authentication is required; update the account session.', signIn: 'expired' };
+  if (err.reason === 'rate_limit' || err.status === 429) return { outcome: 'failed', message: 'Too many check-in requests; try again later.' };
+  if (err.reason === 'disabled' || err.status === 403 || err.reason === 'forbidden') return { outcome: 'ineligible', message: 'Daily check-in is not available for this account.' };
+  if (phase === 'status' && err.code === 'invalid_response') return { outcome: 'failed', message: 'Check-in status could not be read from this site.' };
+  if (err.status === 404 || err.status === 405 || err.reason === 'unsupported') return { outcome: 'ineligible', message: 'Check-in is not supported by this site.' };
+  if (['network', 'timeout', 'redirect', 'transient'].includes(err.code) || err.status >= 500) return { outcome: 'failed', message: 'Check-in could not be completed due to a server or network problem.' };
+  return { outcome: 'failed', message: 'Check-in was not completed.' };
+}
+function ambiguousMutation(error) {
+  return error instanceof ApiError && Boolean(error.status >= 500 || ['network', 'timeout', 'redirect'].includes(error.code) || ((error.code === 'invalid_response' || error.code === 'body_too_large') && error.status >= 200));
+}
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+function claimData(data) {
+  if (!isObject(data)) return null;
+  const reward = data.reward_amount;
+  if (typeof reward !== 'number' || !Number.isFinite(reward) || reward < 0) return null;
+  if (typeof data.new_balance !== 'number' || !Number.isFinite(data.new_balance)) return null;
+  if (typeof data.checked_in_at !== 'string' || !RFC3339.test(data.checked_in_at) || !Number.isFinite(Date.parse(data.checked_in_at))) return null;
+  if (typeof data.message !== 'string' || !data.message.trim()) return null;
+  return { reward };
+}
+function siteClaimData(data) {
+  if (!isObject(data) || typeof data.checked_in !== 'boolean' || data.checked_in !== true) return null;
+  const reward = data.reward;
+  if (typeof reward !== 'number' || !Number.isFinite(reward) || reward < 0) return null;
+  return { reward };
+}
+const PRO_CHECKIN = { path: CHECKIN_STATUS_PATH, parseStatus: checkinStatus, parseClaim: claimData };
+const SITE_CHECKIN = { path: CHECKIN_PATH, parseStatus: siteCheckinStatus, parseClaim: siteClaimData };
+const statusUnsupported = (error) => error instanceof ApiError && (error.status === 404 || error.status === 405);
+async function readCheckinStatus(auth, opts) {
+  let current;
+  try { current = await ensureSession(auth, opts); } catch (error) { return { failure: checkinFailure(error, 'status') }; }
+  try {
+    const result = await authenticatedRequest(current, CHECKIN_STATUS_PATH, opts);
+    const status = checkinStatus(result.data);
+    return status
+      ? { source: PRO_CHECKIN, status, auth: result.auth }
+      : { failure: { outcome: 'failed', message: 'Check-in status was malformed.' } };
+  } catch (error) {
+    if (!statusUnsupported(error)) return { failure: checkinFailure(error, 'status') };
+  }
+  try {
+    const result = await authenticatedRequest(current, CHECKIN_PATH, opts);
+    const status = siteCheckinStatus(result.data);
+    return status
+      ? { source: SITE_CHECKIN, status, auth: result.auth }
+      : { failure: { outcome: 'failed', message: 'Check-in status was malformed.' } };
+  } catch (error) {
+    return { failure: checkinFailure(error, 'status') };
+  }
+}
+async function rereadCheckin(auth, opts, source) {
+  let data;
+  try { data = (await authenticatedRequest(auth, source.path, opts)).data; } catch { return null; }
+  const status = source.parseStatus(data);
+  if (!status || status.checked_in_today !== true) return null;
+  return withCredit({ outcome: 'done', message: 'Check-in completed; the server shows today as already signed in.' }, creditValue(status.reward_amount));
+}
+const doneFromStatus = (status) => withCredit({ outcome: 'done', message: 'Already checked in today.' }, creditValue(status.reward_amount));
+export async function checkinOnce(auth, opts = {}) {
+  const signal = withBudget(opts.signal, CHECKIN_BUDGET), scoped = { ...opts, signal };
+  const read = await readCheckinStatus(auth, scoped);
+  if (read.failure) return read.failure;
+  const { source, status } = read, current = read.auth;
+  if (status.checked_in_today === true && status.doneFirst === true) return doneFromStatus(status);
+  if (status.enabled !== true) return { outcome: 'ineligible', message: 'Daily check-in is disabled for this account.' };
+  if (status.checked_in_today === true) return doneFromStatus(status);
+  let response;
+  try { response = await authenticatedRequest(current, CHECKIN_PATH, { ...scoped, method: 'POST', body: undefined }); } catch (error) {
+    if (error instanceof ApiError && error.status === 409 && error.serverCode === 409 && error.reason === 'already_done') {
+      return { outcome: 'done', message: 'Already checked in today.' };
+    }
+    const failed = checkinFailure(error, 'claim');
+    if (!ambiguousMutation(error) || failed.signIn) return failed;
+    return await rereadCheckin(current, scoped, source) || { outcome: 'failed', message: 'Check-in could not be confirmed.' };
+  }
+  const claimed = source.parseClaim(response.data);
+  if (claimed) return { outcome: 'claimed', credit: claimed.reward, message: 'Check-in claimed.' };
+  return await rereadCheckin(response.auth, scoped, source) || { outcome: 'failed', message: 'Check-in was not confirmed by the server.' };
+}
+function usageError(error) {
+  const err = error instanceof ApiError ? error : null;
+  if (!err) return { error: 'The account request failed.', windows: [] };
+  if (err.code === 'captcha_required') return { error: 'Sign-in requires a captcha; update the account session.', windows: [] };
+  if (err.code === 'two_factor_required') return { error: 'Sign-in requires two-factor authentication; update the account session.', windows: [], signIn: 'expired' };
+  if (err.code === 'session_expired' || err.code === 'credentials' || err.status === 401) return { error: 'Sign-in is required.', windows: [], signIn: 'expired' };
+  return { error: err.message, windows: [] };
+}
+export async function usageOnce(auth, opts = {}) {
+  const signal = withBudget(opts.signal, USAGE_BUDGET), scoped = { ...opts, signal };
+  let data;
+  try { data = (await authenticatedRequest(auth, ME_PATH, scoped)).data; } catch (error) { return usageError(error); }
+  if (!isObject(data)) return { error: 'The account response was invalid.', windows: [] };
+  const balance = data.balance;
+  if (typeof balance !== 'number' || !Number.isFinite(balance)) return { error: 'Wallet balance is unavailable.', windows: [] };
+  const user = [data.username, data.email, authField(auth, 'loginEmail'), authField(auth, 'email')].find(nonEmpty);
+  if (!user) return { error: 'The account identity is unavailable.', windows: [] };
+  return { user, balance: `$${balance.toFixed(2)}`, windows: [] };
+}
+export function accountInfo(auth, name) {
+  const creds = credentials(auth);
+  const result = { id: ID, name: nonEmpty(name) ? name : (creds.username || creds.email || creds.site || 'Sub2API') };
+  if (creds.site) result.site = creds.site;
+  if (creds.email) result.email = creds.email;
+  if (creds.username) result.username = creds.username;
+  return result;
+}
+
+export function meta(auth, key) {
+  return key === undefined ? accountInfo(auth) : authField(auth, key);
+}

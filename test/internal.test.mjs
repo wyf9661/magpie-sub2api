@@ -1,0 +1,1279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  ID, ApiError, normalizeSite, request, login, ensureSession,
+  authenticatedRequest, checkinOnce, usageOnce, accountInfo, meta, readModelKey,
+  readKeyList, readAvailableGroups, createApiKey, deleteApiKey, savedApiKeys,
+  savedKeyRecords
+} from '../internal.mjs';
+
+const SITE = 'https://api.example.test';
+const EMAIL = 'person@example.test';
+const PASSWORD = ['fixture', 'password', 'not-real'].join('-');
+const TOKEN = 'access-token-SYNTHETIC';
+const REFRESH = 'refresh-token-SYNTHETIC';
+const NEW_TOKEN = 'access-token-SYNTHETIC-NEW';
+const NEW_REFRESH = 'refresh-token-SYNTHETIC-NEW';
+const FUTURE = Date.now() + 3_600_000;
+const PAST = Date.now() - 1_000;
+
+function envelope(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify({ code: 0, data }), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers }
+  });
+}
+
+function rejection(status, payload, headers = {}) {
+  return new Response(typeof payload === 'string' ? payload : JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers }
+  });
+}
+
+function queue(...items) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (!items.length) throw new Error('unexpected fetch call');
+    const item = items.shift();
+    if (item instanceof Error) throw item;
+    if (typeof item === 'function') return item({ url, init });
+    return item;
+  };
+  return { fetchImpl, calls };
+}
+
+function authData(overrides = {}) {
+  return {
+    access_token: NEW_TOKEN,
+    refresh_token: NEW_REFRESH,
+    expires_in: 3600,
+    token_type: 'Bearer',
+    user: { id: 7, email: EMAIL, username: 'synthetic-user', role: 'user', balance: 3.5 },
+    ...overrides
+  };
+}
+
+function nestedAuth(metaOverrides = {}, top = {}) {
+  return {
+    id: 'account-synthetic-1',
+    name: 'Synthetic Account',
+    type: 'api',
+    key: 'MODEL-KEY-DO-NOT-TOUCH',
+    topLevelUnknown: { kept: true },
+    metadata: {
+      site: SITE,
+      email: EMAIL,
+      username: 'synthetic-user',
+      password: PASSWORD,
+      accessToken: TOKEN,
+      refreshToken: REFRESH,
+      expiresAt: FUTURE,
+      metadataUnknown: { kept: true },
+      ...metaOverrides
+    },
+    ...top
+  };
+}
+
+function flatAuth(overrides = {}) {
+  return {
+    id: 'account-synthetic-2',
+    type: 'api',
+    key: 'MODEL-KEY-DO-NOT-TOUCH',
+    topLevelUnknown: { kept: true },
+    site: SITE,
+    email: EMAIL,
+    username: 'synthetic-user',
+    password: PASSWORD,
+    accessToken: TOKEN,
+    refreshToken: REFRESH,
+    expiresAt: FUTURE,
+    ...overrides
+  };
+}
+
+function assertSafe(error, marks = [PASSWORD, TOKEN, REFRESH]) {
+  assert.ok(error instanceof ApiError);
+  const visible = [error.message, error.code, error.reason, String(error.stack || '')].join(' ');
+  for (const mark of marks) assert.ok(!visible.includes(mark), `leaked ${mark}`);
+}
+
+function checkinStatus(overrides = {}) {
+  return {
+    enabled: true,
+    checked_in_today: false,
+    reward_min: 0.1,
+    reward_max: 1,
+    ...overrides
+  };
+}
+
+function siteCheckinStatus(overrides = {}) {
+  return {
+    checked_in: false,
+    reward: 0.5,
+    ...overrides
+  };
+}
+
+test('accountInfo and meta field reader are safe for flat and nested auth records', () => {
+  assert.equal(ID, 'sub2api');
+  const nested = accountInfo(nestedAuth(), 'Custom Label');
+  assert.equal(nested.id, 'sub2api');
+  assert.equal(nested.name, 'Custom Label');
+  assert.equal(nested.email, EMAIL);
+  assert.equal(nested.username, 'synthetic-user');
+  const flat = accountInfo(flatAuth());
+  assert.equal(flat.name, 'synthetic-user');
+  assert.equal(flat.site, SITE);
+  assert.equal(meta(nestedAuth(), 'site'), SITE);
+  assert.equal(meta(flatAuth(), 'email'), EMAIL);
+  assert.ok(!JSON.stringify(nested).includes(PASSWORD));
+  assert.ok(!JSON.stringify(nested).includes(TOKEN));
+  assert.ok(!JSON.stringify(flat).includes('MODEL-KEY-DO-NOT-TOUCH'));
+});
+
+test('normalizeSite accepts https and http loopback roots or path prefixes', () => {
+  assert.equal(normalizeSite('https://Example.test/tenant/sub2api/'), 'https://example.test/tenant/sub2api');
+  assert.equal(normalizeSite('https://example.test'), 'https://example.test');
+  assert.equal(normalizeSite('http://localhost:3000/sub2api'), 'http://localhost:3000/sub2api');
+  assert.equal(normalizeSite('http://127.0.0.1:8080'), 'http://127.0.0.1:8080');
+  assert.equal(normalizeSite('http://[::1]:8080/'), 'http://[::1]:8080');
+  assert.equal(normalizeSite('https://example.test/api/v10'), 'https://example.test/api/v10');
+});
+
+test('normalizeSite rejects unsafe or API-duplicating sites without echoing input', () => {
+  const cases = [
+    'http://example.test', 'https://user:pass@example.test', 'https://example.test?x=1',
+    'https://example.test/#frag', 'https://example.test/a/../b', 'https://example.test/a\\b',
+    'https://example.test/api/v1', 'https://example.test/tenant/v1/', 'ftp://example.test',
+    'https://example.test/a//b', 'https://example.test/%2e%2e/secret', 'not a url', ''
+  ];
+  for (const value of cases) {
+    assert.throws(() => normalizeSite(value), (error) => {
+      assertSafe(error, ['pass', '%2e']);
+      assert.equal(error.code, 'invalid_site');
+      if (value) assert.ok(!error.message.includes(value));
+      return true;
+    });
+  }
+});
+
+test('request unwraps data, uses site prefix and enforces redirect errors', async () => {
+  const q = queue(envelope({ ok: true }));
+  const data = await request('https://api.example.test/tenant/sub2api/', '/api/v1/ping', {
+    fetchImpl: q.fetchImpl, token: TOKEN
+  });
+  assert.deepEqual(data, { ok: true });
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, 'https://api.example.test/tenant/sub2api/api/v1/ping');
+  assert.equal(q.calls[0].init.redirect, 'error');
+  assert.equal(q.calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
+  assert.equal(q.calls[0].init.method, 'GET');
+});
+
+test('request rejects unsafe paths and destinations before calling fetch', async () => {
+  const q = queue();
+  for (const path of ['https://evil.test/x', '//evil.test/x', '/api/../secret', '/api/%2e%2e/x', '/api?x=1', 'api/v1/x', '']) {
+    await assert.rejects(request(SITE, path, { fetchImpl: q.fetchImpl }), (error) => {
+      assert.equal(error.code, 'invalid_path');
+      assert.ok(!error.message.includes(path || 'empty'));
+      return true;
+    });
+  }
+  assert.equal(q.calls.length, 0);
+});
+
+test('request rejects non-2xx, malformed envelopes and HTML without raw server text', async () => {
+  const raw = 'RAW-SERVER-MARKER {{SECRET_2f4v2u4r}}';
+  let q = queue(rejection(500, { code: 1, message: raw, data: { reason: 'UNKNOWN_INTERNAL_STATE' } }));
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error, ['RAW-SERVER-MARKER', 'UNKNOWN_INTERNAL_STATE']);
+    assert.equal(error.status, 500);
+    return true;
+  });
+
+  q = queue(rejection(200, { code: 1, message: raw }));
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error, ['RAW-SERVER-MARKER']);
+    assert.equal(error.code, 'api_error');
+    assert.equal(error.status, 200);
+    return true;
+  });
+
+  q = queue(new Response('<html>RAW-SERVER-MARKER</html>', {
+    status: 200, headers: { 'content-type': 'text/html' }
+  }));
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error, ['RAW-SERVER-MARKER']);
+    assert.equal(error.code, 'invalid_response');
+    assert.equal(error.reason, 'unsupported');
+    return true;
+  });
+
+  q = queue(rejection(200, '{not json RAW-SERVER-MARKER'));
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error, ['RAW-SERVER-MARKER']);
+    assert.equal(error.code, 'invalid_response');
+    return true;
+  });
+});
+
+test('request bounds response bodies and rejects out-of-scope response URLs', async () => {
+  let q = queue(new Response('x'.repeat(2 * 1024 * 1024 + 32), {
+    status: 200, headers: { 'content-type': 'application/json' }
+  }));
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: q.fetchImpl }), (error) => {
+    assert.equal(error.code, 'body_too_large');
+    return true;
+  });
+
+  const bytes = new TextEncoder().encode(JSON.stringify({ code: 0, data: { unsafe: true } }));
+  const fake = {
+    status: 200,
+    url: 'https://evil.test/api/v1/x',
+    redirected: false,
+    type: 'basic',
+    headers: new Headers({ 'content-type': 'application/json' }),
+    body: new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } })
+  };
+  q = queue(fake);
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: q.fetchImpl }), (error) => {
+    assert.equal(error.code, 'redirect');
+    return true;
+  });
+});
+
+test('request classifies redirects, timeouts and cancellation', async () => {
+  const redirectError = new TypeError('unexpected redirect');
+  let q = queue(redirectError);
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: q.fetchImpl }), (error) => {
+    assert.equal(error.code, 'redirect');
+    return true;
+  });
+
+  const timeoutFetch = (url, init) => new Promise((resolve, reject) => {
+    init.signal.addEventListener('abort', () => {
+      const error = new Error('aborted');
+      error.name = 'AbortError';
+      reject(error);
+    }, { once: true });
+  });
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: timeoutFetch, timeoutMs: 5 }), (error) => {
+    assert.equal(error.code, 'timeout');
+    return true;
+  });
+
+  const controller = new AbortController();
+  controller.abort();
+  q = queue(envelope({ never: true }));
+  await assert.rejects(request(SITE, '/api/v1/x', { fetchImpl: q.fetchImpl, signal: controller.signal }), (error) => {
+    assert.equal(error.code, 'aborted');
+    return true;
+  });
+  assert.equal(q.calls.length, 0);
+});
+
+test('login sends only the documented body and returns a plain full auth record', async () => {
+  const before = Date.now();
+  const q = queue(envelope(authData()));
+  const record = await login('https://api.example.test/tenant/sub2api/', EMAIL, PASSWORD, { fetchImpl: q.fetchImpl });
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, 'https://api.example.test/tenant/sub2api/api/v1/auth/login');
+  assert.equal(q.calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(q.calls[0].init.body), { email: EMAIL, password: PASSWORD });
+  assert.equal(record.type, 'api');
+  assert.equal(record.key, '');
+  assert.equal(record.metadata.site, 'https://api.example.test/tenant/sub2api');
+  assert.equal(record.metadata.email, EMAIL);
+  assert.equal(record.metadata.username, 'synthetic-user');
+  assert.equal(record.metadata.password, PASSWORD);
+  assert.equal(record.metadata.accessToken, NEW_TOKEN);
+  assert.equal(record.metadata.refreshToken, NEW_REFRESH);
+  assert.ok(record.metadata.expiresAt >= before + 3_600_000);
+  assert.equal(record.metadata.user, undefined);
+});
+
+test('login blocks 2FA and captcha and maps credential rejection', async () => {
+  let q = queue(envelope({ requires_2fa: true }));
+  await assert.rejects(login(SITE, EMAIL, PASSWORD, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error);
+    assert.equal(error.code, 'two_factor_required');
+    return true;
+  });
+
+  q = queue(rejection(200, { code: 1, message: 'CAPTCHA_REQUIRED' }));
+  await assert.rejects(login(SITE, EMAIL, PASSWORD, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error);
+    assert.equal(error.code, 'captcha_required');
+    return true;
+  });
+
+  q = queue(rejection(401, { code: 1, message: 'invalid credentials' }));
+  await assert.rejects(login(SITE, EMAIL, PASSWORD, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error);
+    assert.equal(error.code, 'credentials');
+    assert.equal(error.reason, 'credentials');
+    return true;
+  });
+});
+
+test('login maps 429, 5xx and malformed token payloads without raw echoes', async () => {
+  const raw = 'RAW-SIGNIN-MARKER {{SECRET_6pbp8c9s}}';
+  let q = queue(rejection(429, { code: 1, message: raw }));
+  await assert.rejects(login(SITE, EMAIL, PASSWORD, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error, [PASSWORD, raw]);
+    assert.equal(error.code, 'rate_limited');
+    return true;
+  });
+
+  q = queue(rejection(503, { code: 1, message: raw, data: { detail: raw } }));
+  await assert.rejects(login(SITE, EMAIL, PASSWORD, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error, [PASSWORD, raw]);
+    assert.equal(error.code, 'transient');
+    return true;
+  });
+
+  q = queue(envelope({ access_token: '', token_type: 'Bearer' }));
+  await assert.rejects(login(SITE, EMAIL, PASSWORD, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error);
+    assert.equal(error.code, 'invalid_response');
+    return true;
+  });
+});
+
+test('ensureSession returns a valid unexpired auth unchanged', async () => {
+  const auth = nestedAuth();
+  const q = queue();
+  let saves = 0;
+  const result = await ensureSession(auth, { fetchImpl: q.fetchImpl, save: async () => { saves += 1; } });
+  assert.equal(result, auth);
+  assert.equal(q.calls.length, 0);
+  assert.equal(saves, 0);
+});
+
+test('ensureSession refreshes expired nested auth, saves, and preserves unknown fields and model key', async () => {
+  const auth = nestedAuth({ expiresAt: PAST });
+  const q = queue(envelope({
+    access_token: NEW_TOKEN, refresh_token: NEW_REFRESH, expires_in: 1800, token_type: 'Bearer'
+  }));
+  let saved;
+  const result = await ensureSession(auth, { fetchImpl: q.fetchImpl, save: async (record) => { saved = record; } });
+  assert.notEqual(result, auth);
+  assert.equal(result.key, 'MODEL-KEY-DO-NOT-TOUCH');
+  assert.equal(result.type, 'api');
+  assert.deepEqual(result.topLevelUnknown, { kept: true });
+  assert.deepEqual(result.metadata.metadataUnknown, { kept: true });
+  assert.equal(result.metadata.accessToken, NEW_TOKEN);
+  assert.equal(result.metadata.refreshToken, NEW_REFRESH);
+  assert.ok(result.metadata.expiresAt > Date.now());
+  assert.equal(result.accessToken, undefined);
+  assert.equal(saved, result);
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/refresh`);
+  assert.equal(q.calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(q.calls[0].init.body), { refresh_token: REFRESH });
+});
+
+test('ensureSession refreshes expired flat auth without creating a nested record', async () => {
+  const auth = flatAuth({ expiresAt: PAST });
+  const q = queue(envelope({ access_token: NEW_TOKEN, expires_in: 3600, token_type: 'Bearer' }));
+  const result = await ensureSession(auth, { fetchImpl: q.fetchImpl });
+  assert.equal(result.key, 'MODEL-KEY-DO-NOT-TOUCH');
+  assert.equal(result.accessToken, NEW_TOKEN);
+  assert.equal(result.refreshToken, REFRESH);
+  assert.ok(result.expiresAt > Date.now());
+  assert.equal(result.metadata, undefined);
+  assert.deepEqual(result.topLevelUnknown, { kept: true });
+});
+
+test('ensureSession logs in only when refresh is absent and password exists', async () => {
+  const auth = nestedAuth({ refreshToken: undefined, expiresAt: PAST });
+  const q = queue(envelope(authData()));
+  const result = await ensureSession(auth, { fetchImpl: q.fetchImpl });
+  assert.equal(result.metadata.accessToken, NEW_TOKEN);
+  assert.equal(result.metadata.refreshToken, NEW_REFRESH);
+  assert.equal(result.metadata.password, PASSWORD);
+  assert.equal(result.metadata.email, EMAIL);
+  assert.equal(result.metadata.loginEmail, EMAIL);
+  assert.equal(result.key, 'MODEL-KEY-DO-NOT-TOUCH');
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/login`);
+});
+
+test('ensureSession does not fall back to password on transient, 429 or captcha refresh failures', async () => {
+  const auth = nestedAuth({ expiresAt: PAST });
+  for (const [response, code] of [
+    [rejection(500, { code: 1, message: 'server boom' }), 'transient'],
+    [rejection(429, { code: 1, message: 'RATE_LIMIT' }), 'rate_limited'],
+    [rejection(200, { code: 1, message: 'CAPTCHA_REQUIRED' }), 'captcha_required']
+  ]) {
+    const q = queue(response);
+    await assert.rejects(ensureSession(auth, { fetchImpl: q.fetchImpl }), (error) => {
+      assertSafe(error);
+      assert.equal(error.code, code);
+      return true;
+    });
+    assert.equal(q.calls.length, 1, `${code} must not attempt login`);
+    assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/refresh`);
+  }
+});
+
+test('ensureSession falls back to login after an explicitly invalid refresh', async () => {
+  const auth = nestedAuth({ expiresAt: PAST });
+  const q = queue(rejection(401, { code: 1, message: 'INVALID_REFRESH_TOKEN' }), envelope(authData()));
+  const result = await ensureSession(auth, { fetchImpl: q.fetchImpl });
+  assert.equal(q.calls.length, 2);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/refresh`);
+  assert.equal(q.calls[1].url, `${SITE}/api/v1/auth/login`);
+  assert.equal(result.metadata.accessToken, NEW_TOKEN);
+  assert.equal(result.key, 'MODEL-KEY-DO-NOT-TOUCH');
+});
+
+test('ensureSession reports session_expired when refresh is invalid and no password exists', async () => {
+  const auth = nestedAuth({ password: undefined, expiresAt: PAST });
+  const q = queue(rejection(401, { code: 1, message: 'INVALID_REFRESH_TOKEN' }));
+  await assert.rejects(ensureSession(auth, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error);
+    assert.equal(error.code, 'session_expired');
+    return true;
+  });
+  assert.equal(q.calls.length, 1);
+});
+
+test('ensureSession save failures are best-effort', async () => {
+  const auth = nestedAuth({ expiresAt: PAST });
+  const q = queue(envelope({ access_token: NEW_TOKEN, expires_in: 3600, token_type: 'Bearer' }));
+  const result = await ensureSession(auth, {
+    fetchImpl: q.fetchImpl,
+    save: async () => { throw new Error('host persistence failed'); }
+  });
+  assert.equal(result.metadata.accessToken, NEW_TOKEN);
+});
+
+test('authenticatedRequest saves refreshed creds and retries once after 401', async () => {
+  const auth = nestedAuth();
+  const q = queue(
+    rejection(401, { code: 1, message: 'token expired' }),
+    envelope({ access_token: NEW_TOKEN, refresh_token: NEW_REFRESH, expires_in: 3600, token_type: 'Bearer' }),
+    envelope({ id: 1, email: EMAIL })
+  );
+  let saves = 0;
+  const result = await authenticatedRequest(auth, '/api/v1/auth/me', {
+    fetchImpl: q.fetchImpl,
+    save: async (record) => { saves += 1; assert.equal(record.key, 'MODEL-KEY-DO-NOT-TOUCH'); }
+  });
+  assert.deepEqual(result.data, { id: 1, email: EMAIL });
+  assert.equal(result.auth.metadata.accessToken, NEW_TOKEN);
+  assert.equal(result.auth.key, 'MODEL-KEY-DO-NOT-TOUCH');
+  assert.equal(saves, 1);
+  assert.equal(q.calls.length, 3);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/me`);
+  assert.equal(q.calls[1].url, `${SITE}/api/v1/auth/refresh`);
+  assert.equal(q.calls[2].url, `${SITE}/api/v1/auth/me`);
+  assert.equal(q.calls[2].init.headers.authorization, `Bearer ${NEW_TOKEN}`);
+});
+
+test('authenticatedRequest never loops after a second 401', async () => {
+  const auth = nestedAuth();
+  const q = queue(
+    rejection(401, { code: 1, message: 'invalid token' }),
+    envelope({ access_token: NEW_TOKEN, expires_in: 3600, token_type: 'Bearer' }),
+    rejection(401, { code: 1, message: 'still invalid' })
+  );
+  await assert.rejects(authenticatedRequest(auth, '/api/v1/auth/me', { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error);
+    assert.equal(error.code, 'session_expired');
+    assert.equal(error.status, 401);
+    return true;
+  });
+  assert.equal(q.calls.length, 3);
+});
+
+test('authenticatedRequest does not fall back to login on transient refresh failure', async () => {
+  const auth = nestedAuth();
+  const q = queue(
+    rejection(401, { code: 1, message: 'token expired' }),
+    rejection(500, { code: 1, message: 'boom' })
+  );
+  await assert.rejects(authenticatedRequest(auth, '/api/v1/auth/me', { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error);
+    assert.equal(error.code, 'transient');
+    return true;
+  });
+  assert.equal(q.calls.length, 2);
+});
+
+test('check-in disabled and already signed never POST', async () => {
+  let q = queue(envelope(checkinStatus({ enabled: false })));
+  let result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'ineligible');
+  assert.equal(q.calls.length, 1);
+  assert.ok(!q.calls.some((call) => call.url.endsWith('/api/v1/redeem/checkin')));
+
+  q = queue(envelope(checkinStatus({ checked_in_today: true, reward_amount: 0 })));
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'done');
+  assert.equal(result.credit, 0);
+  assert.equal(q.calls.length, 1);
+  assert.ok(!q.calls.some((call) => call.url.endsWith('/api/v1/redeem/checkin')));
+});
+
+test('check-in malformed booleans and error statuses never POST', async () => {
+  for (const status of [
+    { enabled: 'true', checked_in_today: false },
+    { enabled: true, checked_in_today: 'false' },
+    { enabled: true }
+  ]) {
+    const q = queue(envelope(status));
+    const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'failed');
+    assert.equal(q.calls.length, 1);
+  }
+
+  let q = queue(rejection(500, { code: 1, message: 'boom' }));
+  let result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 1);
+
+  q = queue(rejection(404, { code: 1, message: 'NOT_FOUND' }), rejection(404, { code: 1, message: 'NOT_FOUND' }));
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'ineligible');
+  assert.equal(q.calls.length, 2);
+  assert.ok(!q.calls.some((call) => call.init.method === 'POST'));
+});
+
+test('check-in status HTML is a failure, not success or a claim', async () => {
+  const q = queue(new Response('<html>SYNTHETIC-HTML-MARKER</html>', {
+    status: 200, headers: { 'content-type': 'text/html' }
+  }));
+  const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.ok(!result.message.includes('SYNTHETIC-HTML-MARKER'));
+  assert.equal(result.credit, undefined);
+  assert.equal(q.calls.length, 1);
+});
+
+test('check-in claims only with exact finite success fields', async () => {
+  const q = queue(
+    envelope(checkinStatus()),
+    envelope({
+      reward_amount: 0.25,
+      new_balance: 10,
+      checked_in_at: '2026-01-02T03:04:05Z',
+      message: 'synthetic check-in ok'
+    })
+  );
+  const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'claimed');
+  assert.equal(result.credit, 0.25);
+  assert.equal(q.calls.length, 2);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/redeem/checkin/status`);
+  assert.equal(q.calls[1].url, `${SITE}/api/v1/redeem/checkin`);
+  assert.equal(q.calls[1].init.method, 'POST');
+  assert.equal(q.calls[1].init.body, undefined);
+  assert.equal(q.calls[1].init.headers.authorization, `Bearer ${TOKEN}`);
+  assert.equal(Object.hasOwn(q.calls[1].init.headers, 'content-type'), false);
+});
+
+test('check-in 409 is done and 403 role/disabled are ineligible without extra POSTs', async () => {
+  let q = queue(
+    envelope(checkinStatus()),
+    rejection(409, { code: 409, reason: 'DAILY_CHECKIN_ALREADY_DONE', message: 'already checked in today' })
+  );
+  let result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'done');
+  assert.equal(q.calls.length, 2);
+  assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+
+  q = queue(
+    envelope(checkinStatus()),
+    rejection(403, { code: 1, message: 'DAILY_CHECKIN_ROLE_FORBIDDEN' })
+  );
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'ineligible');
+  assert.equal(q.calls.length, 2);
+
+  q = queue(
+    envelope(checkinStatus()),
+    rejection(403, { code: 1, message: 'DAILY_CHECKIN_DISABLED' })
+  );
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'ineligible');
+  assert.equal(q.calls.length, 2);
+});
+
+test('check-in captcha and rate-limit responses do not claim or retry POST', async () => {
+  let q = queue(
+    envelope(checkinStatus()),
+    rejection(200, { code: 1, message: 'CAPTCHA_REQUIRED' })
+  );
+  let result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'captcha');
+  assert.equal(q.calls.length, 2);
+
+  q = queue(
+    envelope(checkinStatus()),
+    rejection(429, { code: 1, message: 'RATE_LIMIT' })
+  );
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 2);
+});
+
+test('check-in ambiguous network failure rereads status once and never repeats POST', async () => {
+  let q = queue(
+    envelope(checkinStatus()),
+    new TypeError('socket closed after send'),
+    envelope(checkinStatus({ checked_in_today: false }))
+  );
+  let result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 3);
+  assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+  assert.equal(q.calls[2].url, `${SITE}/api/v1/redeem/checkin/status`);
+
+  q = queue(
+    envelope(checkinStatus()),
+    rejection(500, { code: 1, message: 'ambiguous' }),
+    envelope(checkinStatus({ checked_in_today: true, reward_amount: 0.5 }))
+  );
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'done');
+  assert.equal(result.credit, 0.5);
+  assert.equal(q.calls.length, 3);
+  assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+});
+
+test('check-in incomplete claim fields are not claimed and may only settle as done', async () => {
+  for (const data of [
+    { reward_amount: '0.25', new_balance: 10, checked_in_at: '2026-01-02', message: 'x' },
+    { reward_amount: null, new_balance: 10, checked_in_at: '2026-01-02', message: 'x' },
+    { reward_amount: -1, new_balance: 10, checked_in_at: '2026-01-02', message: 'x' },
+    { new_balance: 10, checked_in_at: '2026-01-02', message: 'x' },
+    { reward_amount: 0.25, new_balance: 10, checked_in_at: 'not-a-timestamp', message: 'x' },
+    { reward_amount: 0.25, new_balance: 10, checked_in_at: '2026-01-02 03:04:05', message: 'x' }
+  ]) {
+    const q = queue(
+      envelope(checkinStatus()),
+      envelope(data),
+      envelope(checkinStatus({ checked_in_today: false }))
+    );
+    const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'failed');
+    assert.equal(result.credit, undefined);
+    assert.equal(q.calls.length, 3);
+    assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+  }
+});
+
+test('check-in status falls back only on 404/405 to the site GET route', async () => {
+  for (const status of [404, 405]) {
+    const q = queue(
+      rejection(status, { code: 1, message: status === 404 ? 'NOT_FOUND' : 'METHOD_NOT_ALLOWED' }),
+      envelope(siteCheckinStatus({ checked_in: false, reward: 0 }))
+    );
+    const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'ineligible');
+    assert.deepEqual(q.calls.map((call) => new URL(call.url).pathname), [
+      '/api/v1/redeem/checkin/status',
+      '/api/v1/redeem/checkin'
+    ]);
+    assert.deepEqual(q.calls.map((call) => call.init.method), ['GET', 'GET']);
+    assert.equal(q.calls[1].init.body, undefined);
+  }
+
+  const noCreds = nestedAuth({ refreshToken: undefined, password: undefined });
+  let q = queue(rejection(401, { code: 1, message: 'expired' }));
+  let result = await checkinOnce(noCreds, { fetchImpl: q.fetchImpl });
+  assert.equal(result.signIn, 'expired');
+  assert.equal(q.calls.length, 1);
+
+  q = queue(rejection(403, { code: 1, message: 'DAILY_CHECKIN_ROLE_FORBIDDEN' }));
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'ineligible');
+  assert.equal(q.calls.length, 1);
+
+  q = queue(rejection(429, { code: 1, message: 'RATE_LIMIT' }));
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 1);
+
+  q = queue(rejection(500, { code: 1, message: 'boom' }));
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 1);
+
+  q = queue(new TypeError('offline'));
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 1);
+
+  q = queue(envelope({ enabled: true, checked_in_today: false }));
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 1);
+
+  q = queue(rejection(200, { code: 1, message: 'CAPTCHA_REQUIRED' }));
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'captcha');
+  assert.equal(q.calls.length, 1);
+});
+
+test('check-in site fallback disabled and already done statuses never POST', async () => {
+  let q = queue(
+    rejection(404, { code: 1, message: 'NOT_FOUND' }),
+    envelope(siteCheckinStatus({ checked_in: false, reward: 0 }))
+  );
+  let result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'ineligible');
+  assert.equal(q.calls.length, 2);
+  assert.ok(!q.calls.some((call) => call.init.method === 'POST'));
+
+  for (const reward of [0, 0.35]) {
+    q = queue(
+      rejection(404, { code: 1, message: 'NOT_FOUND' }),
+      envelope(siteCheckinStatus({ checked_in: true, reward }))
+    );
+    result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'done');
+    assert.equal(result.credit, reward);
+    assert.equal(q.calls.length, 2);
+    assert.ok(!q.calls.some((call) => call.init.method === 'POST'));
+  }
+});
+
+test('check-in site fallback claims only a confirmed site success', async () => {
+  const q = queue(
+    rejection(404, { code: 1, message: 'NOT_FOUND' }),
+    envelope(siteCheckinStatus({ checked_in: false, reward: 0.5 })),
+    envelope({ checked_in: true, reward: 0.25 })
+  );
+  const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'claimed');
+  assert.equal(result.credit, 0.25);
+  assert.equal(q.calls.length, 3);
+  assert.deepEqual(q.calls.map((call) => new URL(call.url).pathname), [
+    '/api/v1/redeem/checkin/status',
+    '/api/v1/redeem/checkin',
+    '/api/v1/redeem/checkin'
+  ]);
+  assert.deepEqual(q.calls.map((call) => call.init.method), ['GET', 'GET', 'POST']);
+  assert.equal(q.calls[2].init.body, undefined);
+  assert.equal(q.calls[2].init.headers.authorization, `Bearer ${TOKEN}`);
+  assert.equal(Object.hasOwn(q.calls[2].init.headers, 'content-type'), false);
+  assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+});
+
+test('check-in site fallback malformed status shapes never POST', async () => {
+  const nonFinite = new Response('{"code":0,"data":{"checked_in":false,"reward":1e999}}', {
+    status: 200, headers: { 'content-type': 'application/json' }
+  });
+  const cases = [
+    envelope({ checked_in: 'false', reward: 0.5 }),
+    envelope({ checked_in: 1, reward: 0.5 }),
+    envelope({ reward: 0.5 }),
+    envelope({ checked_in: false }),
+    envelope({ checked_in: false, reward: null }),
+    envelope({ checked_in: false, reward: '0.5' }),
+    envelope({ checked_in: false, reward: -1 }),
+    envelope({ checked_in: false, reward: NaN }),
+    nonFinite
+  ];
+  for (const status of cases) {
+    const q = queue(rejection(404, { code: 1, message: 'NOT_FOUND' }), status);
+    const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'failed');
+    assert.equal(result.credit, undefined);
+    assert.equal(q.calls.length, 2);
+    assert.ok(!q.calls.some((call) => call.init.method === 'POST'));
+  }
+});
+
+test('check-in site fallback failures never POST', async () => {
+  const cases = [
+    { fallback: rejection(404, { code: 1, message: 'NOT_FOUND' }), outcome: 'ineligible', auth: nestedAuth() },
+    { fallback: rejection(401, { code: 1, message: 'expired' }), outcome: 'failed', signIn: 'expired', auth: nestedAuth({ refreshToken: undefined, password: undefined }) },
+    { fallback: rejection(403, { code: 1, message: 'DAILY_CHECKIN_ROLE_FORBIDDEN' }), outcome: 'ineligible', auth: nestedAuth() },
+    { fallback: rejection(429, { code: 1, message: 'RATE_LIMIT' }), outcome: 'failed', auth: nestedAuth() },
+    { fallback: rejection(500, { code: 1, message: 'boom' }), outcome: 'failed', auth: nestedAuth() },
+    { fallback: new TypeError('offline'), outcome: 'failed', auth: nestedAuth() }
+  ];
+  for (const { fallback, outcome, signIn, auth } of cases) {
+    const q = queue(rejection(404, { code: 1, message: 'NOT_FOUND' }), fallback);
+    const result = await checkinOnce(auth, { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, outcome);
+    assert.equal(result.signIn, signIn);
+    assert.equal(q.calls.length, 2);
+    assert.ok(!q.calls.some((call) => call.init.method === 'POST'));
+  }
+});
+
+test('check-in site fallback ambiguous POST rereads the selected site route once', async () => {
+  const status = () => envelope(siteCheckinStatus({ checked_in: false, reward: 0.5 }));
+  const cases = [
+    new TypeError('socket closed after send'),
+    rejection(500, { code: 1, message: 'ambiguous' }),
+    envelope({}),
+    envelope({ checked_in: false, reward: 0.2 }),
+    envelope({ checked_in: true, reward: '0.3' })
+  ];
+  for (const post of cases) {
+    const q = queue(
+      rejection(404, { code: 1, message: 'NOT_FOUND' }),
+      status(),
+      post,
+      envelope(siteCheckinStatus({ checked_in: true, reward: 0.3 }))
+    );
+    const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'done');
+    assert.equal(result.credit, 0.3);
+    assert.equal(q.calls.length, 4);
+    assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+    assert.deepEqual(q.calls.map((call) => new URL(call.url).pathname), [
+      '/api/v1/redeem/checkin/status',
+      '/api/v1/redeem/checkin',
+      '/api/v1/redeem/checkin',
+      '/api/v1/redeem/checkin'
+    ]);
+    assert.deepEqual(q.calls.map((call) => call.init.method), ['GET', 'GET', 'POST', 'GET']);
+  }
+
+  let q = queue(
+    rejection(404, { code: 1, message: 'NOT_FOUND' }),
+    status(),
+    envelope({ checked_in: false, reward: 0.2 }),
+    envelope(siteCheckinStatus({ checked_in: false, reward: 0.5 }))
+  );
+  let result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.credit, undefined);
+  assert.equal(q.calls.length, 4);
+  assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+
+  q = queue(
+    rejection(404, { code: 1, message: 'NOT_FOUND' }),
+    status(),
+    new TypeError('socket closed'),
+    envelope({ checked_in: true })
+  );
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.credit, undefined);
+  assert.equal(q.calls.length, 4);
+  assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+});
+
+test('check-in expired session reports signIn expired without POST', async () => {
+  const q = queue(
+    rejection(401, { code: 1, message: 'expired' }),
+    rejection(401, { code: 1, message: 'refresh invalid' })
+  );
+  const auth = nestedAuth({ refreshToken: undefined, password: undefined });
+  const result = await checkinOnce(auth, { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(result.signIn, 'expired');
+  assert.equal(q.calls.length, 1);
+  assert.ok(!q.calls.some((call) => call.init.method === 'POST'));
+});
+
+test('usageOnce reads wallet balance dollars, preserves zero and rejects unknown values', async () => {
+  let q = queue(envelope({ id: 1, email: EMAIL, username: 'synthetic-user', role: 'user', balance: 0 }));
+  let result = await usageOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.deepEqual(result, { user: 'synthetic-user', balance: '$0.00', windows: [] });
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/me`);
+
+  q = queue(envelope({ id: 1, email: EMAIL, username: 'synthetic-user', role: 'user', balance: 12.3 }));
+  result = await usageOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.balance, '$12.30');
+
+  for (const balance of [undefined, '0', null, NaN]) {
+    q = queue(envelope({ id: 1, email: EMAIL, balance }));
+    result = await usageOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+    assert.deepEqual(result, { error: 'Wallet balance is unavailable.', windows: [] });
+  }
+});
+
+test('usageOnce reports expired sign-in without inventing balance or windows', async () => {
+  const auth = nestedAuth({ refreshToken: undefined, password: undefined });
+  const q = queue(rejection(401, { code: 1, message: 'expired' }));
+  const result = await usageOnce(auth, { fetchImpl: q.fetchImpl });
+  assert.deepEqual(result, { error: 'Sign-in is required.', windows: [], signIn: 'expired' });
+  assert.equal(q.calls.length, 1);
+});
+test('expiry parsing accepts numeric millis strings and renews malformed expiries', async () => {
+  const auth = nestedAuth({ expiresAt: String(Date.now() + 3_600_000) });
+  let q = queue();
+  assert.equal(await ensureSession(auth, { fetchImpl: q.fetchImpl }), auth);
+  assert.equal(q.calls.length, 0);
+
+  for (const expiresAt of [String(PAST), 'not-a-date', '']) {
+    q = queue(envelope({ access_token: NEW_TOKEN, expires_in: 3600, token_type: 'Bearer' }));
+    const result = await ensureSession(nestedAuth({ expiresAt }), { fetchImpl: q.fetchImpl });
+    assert.equal(result.metadata.accessToken, NEW_TOKEN);
+    assert.equal(q.calls.length, 1);
+    assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/refresh`);
+  }
+});
+
+test('generic refresh 400 does not fall back to password login', async () => {
+  const auth = nestedAuth({ expiresAt: PAST });
+  const q = queue(rejection(400, { code: 400, reason: 'BAD_REQUEST', message: 'bad request' }));
+  await assert.rejects(ensureSession(auth, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error);
+    assert.equal(error.code, 'sign_in_rejected');
+    return true;
+  });
+  assert.equal(q.calls.length, 1);
+});
+
+test('check-in strict status bounds are required before POST', async () => {
+  for (const status of [
+    { enabled: true, checked_in_today: false, reward_min: null, reward_max: 1 },
+    { enabled: true, checked_in_today: false, reward_min: 0, reward_max: null },
+    { enabled: true, checked_in_today: false, reward_min: '0', reward_max: 1 },
+    { enabled: true, checked_in_today: false, reward_min: 2, reward_max: 1 },
+    { enabled: true, checked_in_today: false, reward_min: -1, reward_max: 1 }
+  ]) {
+    const q = queue(envelope(status));
+    const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'failed');
+    assert.equal(q.calls.length, 1);
+    assert.ok(!q.calls.some((call) => call.init.method === 'POST'));
+  }
+});
+
+test('only a confirmed 409 reason settles check-in as done', async () => {
+  let q = queue(
+    envelope(checkinStatus()),
+    rejection(409, { code: 409, message: 'some other conflict' })
+  );
+  let result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 2);
+
+  q = queue(
+    envelope(checkinStatus()),
+    rejection(409, { code: 1, reason: 'DAILY_CHECKIN_ALREADY_DONE' })
+  );
+  result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 2);
+});
+
+test('ambiguous check-in re-read requires a complete valid status shape', async () => {
+  const q = queue(
+    envelope(checkinStatus()),
+    new TypeError('socket closed'),
+    envelope({ checked_in_today: true })
+  );
+  const result = await checkinOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 3);
+  assert.equal(q.calls.filter((call) => call.init.method === 'POST').length, 1);
+});
+
+function keyItem(overrides = {}) {
+  return {
+    id: 1,
+    key: 'sk-synthetic-key-one',
+    name: 'Synthetic key',
+    status: 'active',
+    quota: 100,
+    quota_used: 10,
+    expires_at: null,
+    group: { platform: 'openai' },
+    ...overrides,
+  };
+}
+
+function keysPayload(items, overrides = {}) {
+  return { items, total: items.length, page: 1, page_size: 100, pages: 1, ...overrides };
+}
+
+test('refresh and password fallback preserve qualified host identity and raw loginEmail', async () => {
+  const qualified = `${EMAIL} · ${SITE}`;
+  let auth = nestedAuth({ email: qualified, loginEmail: EMAIL, expiresAt: PAST });
+  let q = queue(envelope({ access_token: NEW_TOKEN, expires_in: 3600, token_type: 'Bearer' }));
+  let result = await ensureSession(auth, { fetchImpl: q.fetchImpl });
+  assert.equal(result.metadata.email, qualified);
+  assert.equal(result.metadata.loginEmail, EMAIL);
+
+  auth = nestedAuth({ email: qualified, loginEmail: EMAIL, refreshToken: undefined, expiresAt: PAST });
+  q = queue(envelope(authData()));
+  result = await ensureSession(auth, { fetchImpl: q.fetchImpl });
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/login`);
+  assert.deepEqual(JSON.parse(q.calls[0].init.body), { email: EMAIL, password: PASSWORD });
+  assert.equal(result.metadata.email, qualified);
+  assert.equal(result.metadata.loginEmail, EMAIL);
+});
+
+test('usage user prefers raw /me email or loginEmail over the qualified host email', async () => {
+  const qualified = `${EMAIL} · ${SITE}`;
+  const auth = nestedAuth({ email: qualified, loginEmail: EMAIL });
+  let q = queue(envelope({ id: 1, email: EMAIL, balance: 0 }));
+  let result = await usageOnce(auth, { fetchImpl: q.fetchImpl });
+  assert.deepEqual(result, { user: EMAIL, balance: '$0.00', windows: [] });
+
+  q = queue(envelope({ id: 1, balance: 0 }));
+  result = await usageOnce(auth, { fetchImpl: q.fetchImpl });
+  assert.deepEqual(result, { user: EMAIL, balance: '$0.00', windows: [] });
+});
+
+test('readModelKey selects deterministically and rejects unsafe or unusable keys', async () => {
+  const items = [
+    keyItem({ id: 3, key: 'sk-synthetic-finite-two', quota: 20, quota_used: 5 }),
+    keyItem({ id: 2, key: 'sk-synthetic-unlimited', status: 1, quota: 0, quota_used: 0, group: { platform: 'anthropic' } }),
+    keyItem({ id: 1, key: 'sk-synthetic-finite-one', quota: 20, quota_used: 5 }),
+    keyItem({ id: 4, key: 'sk-synthetic-****' }),
+    keyItem({ id: 5, key: 'sk-synthetic-...' }),
+    keyItem({ id: 6, key: 'sk-synthetic-expired', expires_at: '2020-01-02T03:04:05Z' }),
+    keyItem({ id: 7, key: 'sk-synthetic-exhausted', quota: 5, quota_used: 5 }),
+    keyItem({ id: 8, key: 'sk-synthetic-null-quota', quota: null }),
+    keyItem({ id: 9, key: 'sk-synthetic-bad-status', status: 'inactive' }),
+    keyItem({ id: 10, key: 'sk-synthetic bad-space' }),
+    keyItem({ id: 11, key: '' }),
+    keyItem({ id: 12, key: 'sk-synthetic-string-status', status: '1' }),
+  ];
+  const q = queue(envelope(keysPayload(items)));
+  const selected = await readModelKey(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.deepEqual(selected, { key: 'sk-synthetic-unlimited', id: 2, name: 'Synthetic key', platform: 'anthropic' });
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/keys?page=1&page_size=100`);
+  assert.equal(q.calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
+});
+
+test('readModelKey uses remaining quota then ascending id without an unlimited key', async () => {
+  const q = queue(envelope(keysPayload([
+    keyItem({ id: 9, key: 'sk-synthetic-nine', quota: 100, quota_used: 50 }),
+    keyItem({ id: 4, key: 'sk-synthetic-four', quota: 100, quota_used: 10 }),
+    keyItem({ id: 2, key: 'sk-synthetic-two', quota: 100, quota_used: 10 }),
+  ])));
+  const selected = await readModelKey(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(selected.key, 'sk-synthetic-two');
+  assert.equal(selected.id, 2);
+});
+
+test('readModelKey paginates in order and carries refreshed auth', async () => {
+  const auth = nestedAuth({ expiresAt: PAST });
+  const q = queue(
+    envelope({ access_token: NEW_TOKEN, expires_in: 3600, token_type: 'Bearer' }),
+    envelope(keysPayload([keyItem({ id: 1 })], { total: 2, page: 1, pages: 2 })),
+    envelope(keysPayload([keyItem({ id: 2, key: 'sk-synthetic-page-two' })], { total: 2, page: 2, pages: 2 }))
+  );
+  let saved;
+  const selected = await readModelKey(auth, { fetchImpl: q.fetchImpl, save: async (record) => { saved = record; } });
+  assert.equal(selected.id, 1);
+  assert.equal(q.calls.length, 3);
+  assert.equal(q.calls[1].url, `${SITE}/api/v1/keys?page=1&page_size=100`);
+  assert.equal(q.calls[2].url, `${SITE}/api/v1/keys?page=2&page_size=100`);
+  assert.equal(q.calls[2].init.headers.authorization, `Bearer ${NEW_TOKEN}`);
+  assert.equal(saved.key, 'MODEL-KEY-DO-NOT-TOUCH');
+});
+
+test('readModelKey fails explicitly for unsupported, incomplete, over-page and empty lists', async () => {
+  const cases = [
+    [envelope({ items: [], total: 0, page: 1, page_size: 100, pages: 1, extra: true }), 'no_valid_key'],
+    [envelope({ items: [], total: 0, page: 1, page_size: 100 }), 'keys_unsupported'],
+    [envelope({ items: [keyItem()], total: 2, page: 1, page_size: 100, pages: 1 }), 'keys_incomplete'],
+    [envelope({ items: [], total: 0, page: 1, page_size: 100, pages: 11 }), 'keys_incomplete'],
+  ];
+  for (const [response, code] of cases) {
+    const q = queue(response);
+    await assert.rejects(readModelKey(nestedAuth(), { fetchImpl: q.fetchImpl }), (error) => {
+      assertSafe(error);
+      assert.equal(error.code, code);
+      return true;
+    });
+  }
+});
+
+test('readModelKey errors never echo a rejected key', async () => {
+  const masked = 'sk-synthetic-LIVE-MARKER-****';
+  const q = queue(envelope(keysPayload([keyItem({ key: masked })])));
+  await assert.rejects(readModelKey(nestedAuth(), { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error, [masked]);
+    assert.equal(error.code, 'no_valid_key');
+    return true;
+  });
+});
+
+test('readKeyList returns all keys with safe group metadata and keeps unusable rows', async () => {
+  const q = queue(envelope(keysPayload([
+    keyItem({ id: 11, status: 'inactive', group: { id: 10, name: 'Group One', platform: 'anthropic' } }),
+    keyItem({ id: 12, key: 'sk-synthetic-usable', group: { id: 10, name: 'Group One', platform: 'anthropic' } }),
+    keyItem({ id: 13, key: 'sk-synthetic-masked-****' })
+  ])));
+  const result = await readKeyList(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.equal(result.keys.length, 3);
+  assert.equal(result.keys[0].id, 12);
+  assert.equal(result.keys[0].usable, true);
+  assert.equal(result.keys[0].groupId, 10);
+  assert.equal(result.keys[0].groupName, 'Group One');
+  assert.equal(result.keys[1].id, 11);
+  assert.equal(result.keys[1].usable, false);
+  assert.equal(result.keys[2].key, null);
+  assert.equal(result.auth.metadata.accessToken, TOKEN);
+  assert.equal(q.calls.length, 1);
+});
+
+test('readAvailableGroups parses the flat available-group array and rejects unsupported shapes', async () => {
+  const q = queue(envelope([
+    { id: 10, name: 'Group One', platform: 'anthropic', status: 'active' },
+    { id: 'g2', name: 'Group Two', platform: 'openai', status: 'active' },
+    { id: 10, name: 'Duplicate', platform: 'openai', status: 'active' },
+    { id: 30, name: 'Disabled', platform: 'openai', status: 'inactive' },
+    { id: null, name: 'No id', platform: 'openai' }
+  ]));
+  const result = await readAvailableGroups(nestedAuth(), { fetchImpl: q.fetchImpl });
+  assert.deepEqual(result.groups, [
+    { id: 10, name: 'Group One', platform: 'anthropic' },
+    { id: 'g2', name: 'Group Two', platform: 'openai' }
+  ]);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/groups/available`);
+
+  for (const response of [
+    envelope({ unexpected: [{ id: 1, name: 'Nested', platform: 'openai' }] }),
+    rejection(404, { code: 1, message: 'NOT_FOUND' })
+  ]) {
+    const bad = queue(response);
+    try {
+      await readAvailableGroups(nestedAuth(), { fetchImpl: bad.fetchImpl });
+      assert.fail('expected group parsing to fail');
+    } catch (error) {
+      assert.equal(error.code, 'groups_unsupported');
+    }
+  }
+});
+
+test('createApiKey sends only name and group_id and validates local input', async () => {
+  const q = queue(envelope({ id: 12, key: 'sk-synthetic-created' }));
+  const result = await createApiKey(nestedAuth(), { name: '  New key  ', groupId: 10 }, { fetchImpl: q.fetchImpl });
+  assert.equal(result.name, 'New key');
+  assert.equal(result.groupId, 10);
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/keys`);
+  assert.equal(q.calls[0].init.method, 'POST');
+  assert.equal(q.calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
+  assert.deepEqual(JSON.parse(q.calls[0].init.body), { name: 'New key', group_id: 10 });
+
+  const empty = queue();
+  for (const input of [{ name: '', groupId: 10 }, { name: 'Name', groupId: null }, { name: 'Name', groupId: 'bad group' }]) {
+    await assert.rejects(createApiKey(nestedAuth(), input, { fetchImpl: empty.fetchImpl }), (error) => {
+      assert.ok(error instanceof ApiError);
+      return true;
+    });
+  }
+  assert.equal(empty.calls.length, 0);
+});
+
+test('deleteApiKey uses DELETE and accepts an empty 204 without echoing the id', async () => {
+  const q = queue(new Response(null, { status: 204 }));
+  const result = await deleteApiKey(nestedAuth(), 12, { fetchImpl: q.fetchImpl });
+  assert.equal(result.data, null);
+  assert.equal(q.calls.length, 1);
+  assert.equal(q.calls[0].url, `${SITE}/api/v1/keys/12`);
+  assert.equal(q.calls[0].init.method, 'DELETE');
+  assert.equal(q.calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
+
+  const invalid = queue();
+  await assert.rejects(deleteApiKey(nestedAuth(), '../admin', { fetchImpl: invalid.fetchImpl }), (error) => {
+    assert.equal(error.code, 'invalid_key_id');
+    assert.ok(!error.message.includes('../admin'));
+    return true;
+  });
+  assert.equal(invalid.calls.length, 0);
+});
+
+test('savedApiKeys upgrades legacy auth and filters unsafe or expired metadata keys', () => {
+  const legacy = savedApiKeys(nestedAuth());
+  assert.equal(legacy.length, 1);
+  assert.equal(legacy[0].key, 'MODEL-KEY-DO-NOT-TOUCH');
+  assert.equal(legacy[0].usable, true);
+  assert.equal(legacy[0].active, true);
+
+  const auth = nestedAuth({
+    apiKeyId: 12,
+    apiKeys: [
+      { id: 11, key: 'sk-synthetic-old', platform: 'anthropic', groupId: 10, unlimited: true, remaining: 0 },
+      { id: 12, key: 'sk-synthetic-active', platform: 'openai', groupId: 20, unlimited: false, remaining: 5 },
+      { id: 13, key: 'sk-synthetic-expired', expiresAt: '2020-01-02T03:04:05Z', unlimited: true },
+      { id: 14, key: 'sk-synthetic-masked-****' },
+      { id: '../bad', key: 'sk-synthetic-bad-id', unlimited: true }
+    ]
+  });
+  auth.key = 'sk-synthetic-active';
+  const keys = savedApiKeys(auth);
+  assert.deepEqual(keys.map((key) => key.id), [12, 11]);
+  assert.equal(keys[0].active, true);
+  assert.equal(keys[0].groupId, 20);
+  assert.equal(keys[1].platform, 'anthropic');
+
+  const records = savedKeyRecords([
+    { id: 11, key: 'sk-old', platform: 'anthropic', groupId: 10, unlimited: true, remaining: 0 },
+    { id: 12, key: 'sk-active', platform: 'openai', groupId: 20, unlimited: false, remaining: 5 }
+  ], 12);
+  assert.deepEqual(records.map((record) => record.id), [12, 11]);
+  assert.equal(JSON.stringify(records).includes('MODEL-KEY-DO-NOT-TOUCH'), false);
+  assert.equal(records[0].active, true);
+});
+
+test('key mutation errors never echo raw keys or names', async () => {
+  const secret = 'RAW-CREATE-MARKER-SECRET';
+  const q = queue(rejection(400, { code: 1, message: secret }));
+  await assert.rejects(createApiKey(nestedAuth(), { name: 'Safe name', groupId: 10 }, { fetchImpl: q.fetchImpl }), (error) => {
+    assertSafe(error, [secret]);
+    return true;
+  });
+
+  const del = queue(rejection(500, { code: 1, message: secret }));
+  await assert.rejects(deleteApiKey(nestedAuth(), 12, { fetchImpl: del.fetchImpl }), (error) => {
+    assertSafe(error, [secret]);
+    return true;
+  });
+});
+
+test('savedKeyRecords caps stored keys at MAX_SAVED_KEYS and keeps the active key first', () => {
+  const keys = Array.from({ length: 40 }, (_, index) => ({
+    id: index + 1,
+    key: `sk-synthetic-capped-${index + 1}`,
+    platform: 'openai',
+    groupId: 1,
+    unlimited: true,
+    remaining: 0
+  }));
+  const records = savedKeyRecords(keys, 39);
+  assert.equal(records.length, 32);
+  assert.equal(records[0].id, 39);
+});
+
+test('savedApiKeys never resurrects auth.key when an apiKeys array exists', () => {
+  const empty = nestedAuth({ apiKeys: [] });
+  empty.key = 'sk-synthetic-should-not-resurrect';
+  assert.deepEqual(savedApiKeys(empty), []);
+
+  const expired = nestedAuth({
+    apiKeys: [{ id: 11, key: 'sk-synthetic-expired-active', unlimited: true, remaining: 0, expiresAt: '2020-01-02T03:04:05Z' }]
+  });
+  expired.key = 'sk-synthetic-expired-active';
+  assert.deepEqual(savedApiKeys(expired), []);
+});
+
+test('create and delete mutations do not replay after a 401', async () => {
+  for (const [name, run] of [
+    ['create', (opts) => createApiKey(nestedAuth(), { name: 'Synthetic', groupId: 10 }, opts)],
+    ['delete', (opts) => deleteApiKey(nestedAuth(), 12, opts)]
+  ]) {
+    const q = queue(rejection(401, { code: 1, message: 'expired' }));
+    await assert.rejects(run({ fetchImpl: q.fetchImpl }), (error) => {
+      assertSafe(error);
+      assert.equal(error.code, 'session_expired');
+      return true;
+    });
+    assert.equal(q.calls.length, 1, `${name} must not replay`);
+  }
+});
