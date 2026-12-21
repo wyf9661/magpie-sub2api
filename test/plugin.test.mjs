@@ -109,15 +109,13 @@ test('config adds only the sentinel Sub2API provider and preserves user config',
   });
 });
 
-test('auth method asks native fields plus operation/protocol selects and has no auth.models hook', async () => {
+test('auth method is read-only and has no auth.models hook', async () => {
   const { value } = await hooks();
   const method = value.auth.methods[0];
   assert.equal(method.type, 'api');
   assert.equal(method.keyless, true);
   assert.deepEqual(method.prompts.map((prompt) => prompt.key), ['site', 'email', 'password', 'operation', 'protocol']);
-  const operation = method.prompts[3];
-  assert.equal(operation.type, 'select');
-  assert.deepEqual(operation.options.map((option) => option.value), ['use', 'add', 'delete']);
+  assert.deepEqual(method.prompts[3].options.map((option) => option.value), ['read']);
   const select = method.prompts[4];
   assert.equal(select.type, 'select');
   assert.deepEqual(select.options.map((option) => option.value), ['auto', 'responses', 'messages', 'chat']);
@@ -450,199 +448,91 @@ test('loader rejects a namespaced model whose group protocol does not match the 
   } finally { q.restore(); }
 });
 
-test('ask builds group/key-name and safe delete selections without exposing raw keys', async () => {
+test('auth method exposes no key-management interaction and production paths only read keys', async () => {
   const { value } = await hooks();
   const method = value.auth.methods[0];
-  const groups = envelope([
-    { id: 1, name: 'Group One', platform: 'anthropic', status: 'active' },
-    { id: 2, name: 'Group Two', platform: 'openai', status: 'active' }
-  ]);
-  let q = mockFetch(envelope(authData()), keysEnvelope([keyItem({ id: 11 })]), groups);
-  try {
-    const inputs = { site: SITE, email: EMAIL, password: PASSWORD, operation: 'add', protocol: 'auto' };
-    const groupPrompt = await method.ask(inputs);
-    assert.equal(groupPrompt.key, 'groupId');
-    assert.deepEqual(groupPrompt.options.map((option) => option.value), ['1', '2']);
-    assert.ok(groupPrompt.options.every((option) => !option.label.includes(MODEL_KEY)));
-    assert.ok(groupPrompt.options.every((option) => !option.label.includes(KEY_NAME_SECRET)));
-    const namePrompt = await method.ask({ ...inputs, groupId: '1' });
-    assert.equal(namePrompt.key, 'keyName');
-    assert.ok(namePrompt.message.includes('不会显示 Key 明文'));
-    assert.equal(q.calls.length, 3);
-  } finally { q.restore(); }
+  assert.deepEqual(method.prompts.map((prompt) => prompt.key), ['site', 'email', 'password', 'operation', 'protocol']);
+  assert.deepEqual(method.prompts[3].options.map((option) => option.value), ['read']);
+  assert.equal(await method.ask({ site: SITE, email: EMAIL, password: PASSWORD, operation: 'read', protocol: 'auto' }), null);
 
-  q = mockFetch(envelope(authData()), keysEnvelope([
-    keyItem({ id: 11, name: KEY_NAME_SECRET }),
-    keyItem({ id: 12, key: MODEL_KEY_TWO, name: 'Second key', group: { id: 2, platform: 'openai' } })
-  ]), groups);
+  const q = mockFetch(
+    envelope(authData()), keysEnvelope([keyItem()]),
+    keysEnvelope([keyItem()]), list([{ id: 'fixture-model', name: 'Fixture Model' }]),
+    envelope({ email: EMAIL, username: 'synthetic-user', balance: 2.5 }),
+    envelope({ enabled: false, checked_in_today: false, reward_min: 0, reward_max: 0 })
+  );
   try {
-    const prompt = await method.ask({ site: SITE, email: EMAIL, password: PASSWORD, operation: 'delete', protocol: 'auto' });
-    assert.equal(prompt.key, 'deleteKeyId');
-    assert.deepEqual(prompt.options.map((option) => option.value), ['11', '12']);
-    const labels = prompt.options.map((option) => option.label).join('\n');
-    assert.ok(!labels.includes(MODEL_KEY));
-    assert.ok(!labels.includes(MODEL_KEY_TWO));
-    assert.ok(labels.includes(KEY_NAME_SECRET));
-    assert.ok(labels.includes('Group One') === false);
-    const confirm = await method.ask({
-      site: SITE, email: EMAIL, password: PASSWORD, operation: 'delete', protocol: 'auto',
-      deleteKeyId: '11'
+    const authorized = await method.authorize({
+      site: SITE, email: EMAIL, password: PASSWORD, protocol: 'auto', operation: 'read'
+    }, {});
+    assert.equal(authorized.type, 'success');
+    assert.equal(authorized.key, MODEL_KEY);
+    const models = await value.provider.models({}, { auth: authorized });
+    assert.equal(models['fixture-model'].id, 'fixture-model');
+    const usage = await value.auth.usage(async () => authorized, {}, {});
+    assert.equal(usage.balance, '$2.50');
+    const checkin = await value.auth.checkin(async () => authorized, {}, {});
+    assert.equal(checkin.outcome, 'ineligible');
+
+    const keyCalls = q.calls.filter((call) => {
+      const url = new URL(String(call.input));
+      return url.pathname === '/api/v1/keys' || url.pathname.startsWith('/api/v1/keys/');
     });
-    assert.equal(confirm.key, 'deleteConfirm');
-    assert.deepEqual(confirm.options.map((option) => option.value), ['no', 'yes']);
-    assert.ok(confirm.message.includes('站点'));
-    assert.ok(confirm.message.includes('其他应用'));
+    assert.equal(keyCalls.length, 2);
+    assert.ok(keyCalls.every((call) => call.init.method === 'GET'));
+    assert.ok(q.calls.every((call) => call.init.method !== 'DELETE' || !String(call.input).includes('/api/v1/keys')));
+    assert.ok(q.calls.every((call) => call.init.method !== 'POST' || !String(call.input).includes('/api/v1/keys')));
+    assert.ok(!q.calls.some((call) => String(call.input).includes('/api/v1/groups')));
   } finally { q.restore(); }
 });
 
-test('authorize add creates a key by login, re-reads keys, and returns the new deterministic selection', async () => {
+test('AT login saves validated custom endpoints and rotated access/refresh tokens', async () => {
   const { value } = await hooks();
-  const method = value.auth.methods[0];
-  const newKey = 'sk-synthetic-created-key';
-  const newName = 'Magpie key';
-  const old = keyItem({ id: 11, key: MODEL_KEY, name: 'Old key', group: { id: 1, name: 'Group One', platform: 'anthropic' } });
-  const added = keyItem({ id: 12, key: newKey, name: newName, group: { id: 1, name: 'Group One', platform: 'anthropic' } });
+  const method = value.auth.methods[1];
+  const askBase = { site: SITE, accessToken: ACCESS, refreshToken: REFRESH, protocol: 'auto' };
+  assert.equal((await method.ask(askBase)).key, 'usagePath');
+  assert.equal((await method.ask({ ...askBase, usagePath: '' })).key, 'checkinStatusPath');
+  assert.equal((await method.ask({ ...askBase, usagePath: '', checkinStatusPath: '' })).key, 'checkinClaimPath');
+  assert.equal(await method.ask({ ...askBase, usagePath: '', checkinStatusPath: '', checkinClaimPath: '' }), null);
+
+  const rotatedAccess = 'synthetic-access-token-rotated';
+  const rotatedRefresh = 'synthetic-refresh-token-rotated';
   const q = mockFetch(
-    envelope(authData()),
-    keysEnvelope([old]),
-    envelope([{ id: 1, name: 'Group One', platform: 'anthropic', status: 'active' }]),
-    envelope(added),
-    keysEnvelope([old, added]),
-    list([{ id: 'claude-model', name: 'Claude Model' }]),
-    list([{ id: 'claude-model', name: 'Claude Model' }])
+    new Response(JSON.stringify({ code: 1, message: 'expired' }), { status: 401, headers: { 'content-type': 'application/json' } }),
+    envelope({ access_token: rotatedAccess, refresh_token: rotatedRefresh, expires_in: 3600, token_type: 'Bearer' }),
+    envelope({ email: EMAIL, username: 'synthetic-user', balance: 0 }),
+    keysEnvelope([keyItem()])
   );
   try {
     const result = await method.authorize({
-      site: SITE, email: EMAIL, password: PASSWORD, operation: 'add', protocol: 'auto',
-      groupId: '1', keyName: newName
+      ...askBase, usagePath: `${SITE}/wallet/custom`,
+      checkinStatusPath: '/v2/checkin/status', checkinClaimPath: '/v2/checkin/claim'
     }, {});
     assert.equal(result.type, 'success');
-    assert.equal(result.key, newKey);
-    assert.equal(result.metadata.apiKeyId, 12);
-    assert.equal(result.metadata.email, `${EMAIL} · ${SITE}`);
-    assert.equal(result.metadata.loginEmail, EMAIL);
-    assert.equal(result.metadata.apiKeys.length, 2);
-    assert.deepEqual(result.metadata.apiKeys.map((key) => key.id), [12, 11]);
-    assert.ok(result.metadata.modelRoutes['claude-model@sub2api:g1:k11']);
-    assert.deepEqual(result.metadata.modelRoutes['claude-model@sub2api:g1:k11'].keys.sort(), ['11', '12']);
-    assert.equal(q.calls.filter((call) => call.init.method === 'POST' && String(call.input).endsWith('/api/v1/keys')).length, 1);
-    const create = q.calls.find((call) => call.init.method === 'POST' && String(call.input).endsWith('/api/v1/keys'));
-    assert.deepEqual(JSON.parse(create.init.body), { name: newName, group_id: 1 });
-    assert.ok(!JSON.stringify(result.metadata).includes(newName));
+    assert.equal(result.metadata.accessToken, rotatedAccess);
+    assert.equal(result.metadata.refreshToken, rotatedRefresh);
+    assert.equal(result.metadata.usagePath, '/wallet/custom');
+    assert.equal(result.metadata.checkinStatusPath, '/v2/checkin/status');
+    assert.equal(result.metadata.checkinClaimPath, '/v2/checkin/claim');
+    assert.equal(q.calls[1].init.method, 'POST');
+    assert.equal(String(q.calls[1].input), `${SITE}/api/v1/auth/refresh`);
+    assert.equal(q.calls[2].init.headers.authorization, `Bearer ${rotatedAccess}`);
+    assert.equal(q.calls[3].init.headers.authorization, `Bearer ${rotatedAccess}`);
   } finally { q.restore(); }
 });
 
-test('authorize add reconciles an ambiguous create by re-reading keys without retrying POST', async () => {
+test('invalid custom endpoint fails locally without exposing credentials', async () => {
   const { value } = await hooks();
-  const method = value.auth.methods[0];
-  const newKey = 'sk-synthetic-created-after-timeout';
-  const newName = 'Ambiguous key';
-  const old = keyItem({ id: 11, key: MODEL_KEY, group: { id: 1, platform: 'anthropic' } });
-  const added = keyItem({ id: 12, key: newKey, name: newName, group: { id: 1, platform: 'anthropic' } });
-  const q = mockFetch(
-    envelope(authData()),
-    keysEnvelope([old]),
-    envelope([{ id: 1, name: 'Group One', platform: 'anthropic', status: 'active' }]),
-    new TypeError('socket closed after create'),
-    keysEnvelope([old, added]),
-    list([{ id: 'claude-model' }]),
-    list([{ id: 'claude-model' }])
-  );
-  try {
-    const result = await method.authorize({
-      site: SITE, email: EMAIL, password: PASSWORD, operation: 'add', protocol: 'auto',
-      groupId: '1', keyName: newName
-    }, {});
-    assert.equal(result.type, 'success');
-    assert.equal(result.key, newKey);
-    const posts = q.calls.filter((call) => call.init.method === 'POST' && String(call.input).endsWith('/api/v1/keys'));
-    assert.equal(posts.length, 1);
-  } finally { q.restore(); }
-});
-
-test('authorize delete requires an explicit yes confirmation before any request', async () => {
-  const { value } = await hooks();
-  const method = value.auth.methods[0];
+  const method = value.auth.methods[1];
   const q = mockFetch();
   try {
-    const base = {
-      site: SITE, email: EMAIL, password: PASSWORD, operation: 'delete', protocol: 'auto',
-      deleteKeyId: '11'
-    };
-    for (const inputs of [base, { ...base, deleteConfirm: 'no' }]) {
-      const result = await method.authorize(inputs, {});
-      assert.equal(result.type, 'failed');
-      assert.equal(result.error, 'API key deletion was not confirmed.');
-    }
-    assert.equal(q.calls.length, 0);
-  } finally { q.restore(); }
-});
-
-test('authorize delete removes only the selected key and returns another active key', async () => {
-  const { value } = await hooks();
-  const method = value.auth.methods[0];
-  const first = keyItem({ id: 11, key: MODEL_KEY, name: 'Delete me', group: { id: 1, platform: 'anthropic' } });
-  const second = keyItem({ id: 12, key: MODEL_KEY_TWO, name: 'Keep me', group: { id: 1, platform: 'anthropic' } });
-  const q = mockFetch(
-    envelope(authData()),
-    keysEnvelope([first, second]),
-    new Response(null, { status: 204 }),
-    keysEnvelope([second])
-  );
-  try {
     const result = await method.authorize({
-      site: SITE, email: EMAIL, password: PASSWORD, operation: 'delete', protocol: 'auto',
-      deleteKeyId: '11', deleteConfirm: 'yes'
-    }, {});
-    assert.equal(result.type, 'success');
-    assert.equal(result.key, MODEL_KEY_TWO);
-    assert.equal(result.metadata.apiKeyId, 12);
-    assert.deepEqual(result.metadata.apiKeys.map((key) => key.id), [12]);
-    assert.equal(result.metadata.email, `${EMAIL} · ${SITE}`);
-    const deletes = q.calls.filter((call) => call.init.method === 'DELETE');
-    assert.equal(deletes.length, 1);
-    assert.equal(String(deletes[0].input), `${SITE}/api/v1/keys/11`);
-    assert.ok(!JSON.stringify(result.metadata).includes(MODEL_KEY));
-  } finally { q.restore(); }
-});
-
-test('authorize delete refuses to remove the last usable key before sending DELETE', async () => {
-  const { value } = await hooks();
-  const method = value.auth.methods[0];
-  const q = mockFetch(
-    envelope(authData()),
-    keysEnvelope([keyItem({ id: 11, key: MODEL_KEY, group: { id: 1, platform: 'anthropic' } })])
-  );
-  try {
-    const result = await method.authorize({
-      site: SITE, email: EMAIL, password: PASSWORD, operation: 'delete', protocol: 'auto',
-      deleteKeyId: '11', deleteConfirm: 'yes'
+      site: SITE, accessToken: ACCESS, refreshToken: REFRESH, protocol: 'auto',
+      usagePath: `https://evil.example.test/${ACCESS}`
     }, {});
     assert.equal(result.type, 'failed');
-    assert.equal(result.error, 'Deleting this key would leave no usable model key; add another key first.');
-    assert.equal(q.calls.filter((call) => call.init.method === 'DELETE').length, 0);
-  } finally { q.restore(); }
-});
-
-test('authorize delete reconciles an ambiguous DELETE by re-reading keys', async () => {
-  const { value } = await hooks();
-  const method = value.auth.methods[0];
-  const first = keyItem({ id: 11, key: MODEL_KEY, group: { id: 1, platform: 'anthropic' } });
-  const second = keyItem({ id: 12, key: MODEL_KEY_TWO, group: { id: 1, platform: 'anthropic' } });
-  const q = mockFetch(
-    envelope(authData()),
-    keysEnvelope([first, second]),
-    new TypeError('socket closed after delete'),
-    keysEnvelope([second])
-  );
-  try {
-    const result = await method.authorize({
-      site: SITE, email: EMAIL, password: PASSWORD, operation: 'delete', protocol: 'auto',
-      deleteKeyId: '11', deleteConfirm: 'yes'
-    }, {});
-    assert.equal(result.type, 'success');
-    assert.equal(result.key, MODEL_KEY_TWO);
-    assert.equal(q.calls.filter((call) => call.init.method === 'DELETE').length, 1);
+    for (const secret of [ACCESS, REFRESH, PASSWORD, MODEL_KEY]) assert.equal(JSON.stringify(result).includes(secret), false);
+    assert.equal(q.calls.length, 0);
   } finally { q.restore(); }
 });
 

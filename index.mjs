@@ -1,23 +1,13 @@
 import { createHash } from "node:crypto"
 import {
-  ApiError, ID, MAX_SAVED_KEYS, apiBase, authenticatedRequest, checkinOnce, createApiKey, deleteApiKey,
-  isAmbiguousMutation, login, meta, normalizeSite, readAvailableGroups, readKeyList,
-  request, savedApiKeys, savedKeyRecords, usageOnce,
+  ApiError, ID, MAX_SAVED_KEYS, apiBase, authenticatedRequest, checkinOnce, login, meta,
+  normalizeEndpointPath, normalizeSite, readKeyList, request, savedApiKeys, savedKeyRecords, usageOnce,
 } from "./internal.mjs"
 import { MODEL_DEFAULTS, catalogFromSources } from "./models.mjs"
 
 const LABEL = "Sub2API"
 const MARKER = "@sub2api:"
-const OPERATION_OPTIONS = [
-  { label: "使用现有 Key（默认）", value: "use" },
-  { label: "新增 API Key", value: "add" },
-  { label: "删除 API Key", value: "delete" },
-]
-const OPERATIONS = new Set(["use", "add", "delete"])
-const DELETE_CONFIRM_OPTIONS = [
-  { label: "取消，不删除", value: "no" },
-  { label: "确认在站点删除", value: "yes" },
-]
+const OPERATION_OPTIONS = [{ label: "读取现有 Key（只读）", value: "read" }]
 const PROTOCOL_OPTIONS = [
   { label: "自动（按站点分组）", value: "auto" },
   { label: "OpenAI Responses", value: "responses" },
@@ -36,7 +26,7 @@ function protocolChoice(value) {
 }
 
 function operationChoice(value) {
-  return OPERATIONS.has(value) ? value : "use"
+  return value === "read" || value === undefined ? "read" : ""
 }
 
 function autoNpm(platform) {
@@ -59,10 +49,6 @@ function protocolForAuth(auth) {
 
 function safeMessage(error) {
   return error instanceof ApiError ? error.message : "Sub2API 操作失败"
-}
-
-function askMessage(error) {
-  return new Error(safeMessage(error))
 }
 
 function errorBody(status, code, message) {
@@ -99,26 +85,8 @@ function parseNamespacedApiId(value) {
   return { apiId: value, raw, kind: match[1], id, ...(keyId ? { keyId } : {}) }
 }
 
-function selectableKeyId(id) {
-  if (typeof id === "number") return Number.isSafeInteger(id) && id >= 0
-  return typeof id === "string" && /^[A-Za-z0-9._-]{1,80}$/.test(id) && id !== "." && id !== ".."
-}
-
 function sameId(a, b) {
   return String(a) === String(b)
-}
-
-function keyOptionLabel(key) {
-  const platform = key.platform ? ` · ${key.platform}` : ""
-  const group = key.groupName ? ` · ${key.groupName}` : key.groupId !== undefined ? ` · 分组 ${key.groupId}` : ""
-  const name = key.name ? ` · ${key.name}` : ""
-  const state = key.usable ? "" : " · 不可用"
-  return (`#${key.id}${group}${platform}${name}${state}`).slice(0, 180)
-}
-
-function groupOptionLabel(group) {
-  const platform = group.platform ? ` · ${group.platform}` : ""
-  return `#${group.id} · ${group.name}${platform}`.slice(0, 180)
 }
 
 function accountFingerprint(auth) {
@@ -541,103 +509,6 @@ async function authorizeUse(site, auth, protocol, opts) {
   return successResult(list.auth, list.keys, selected, { protocol, routes })
 }
 
-function createdKey(keys, beforeIds, name, groupId) {
-  const added = keys.filter((key) => !beforeIds.has(String(key.id)))
-  const matching = added.filter((key) => key.name === name &&
-    (groupId === undefined || (key.groupId !== undefined && sameId(key.groupId, groupId))))
-  if (matching.length === 1) return matching[0]
-  if (added.length === 1 && groupId !== undefined && added[0].groupId !== undefined && sameId(added[0].groupId, groupId)) {
-    return added[0]
-  }
-  return null
-}
-
-async function authorizeAdd(site, auth, inputs, protocol, opts) {
-  if (inputs?.groupId === undefined || inputs?.groupId === null || !nonEmpty(inputs?.keyName)) {
-    throw new ApiError("interactive_required", "Interactive group and key-name questions are required for adding a key.", { reason: "interactive_required" })
-  }
-  const current = await readKeyList(auth, opts)
-  let groupsResult
-  try { groupsResult = await readAvailableGroups(current.auth, opts); } catch (error) { throw error; }
-  const groupId = String(inputs.groupId)
-  const group = groupsResult.groups.find((item) => sameId(item.id, groupId))
-  if (!group) throw new ApiError("group_unavailable", "The selected Sub2API group is no longer available.", { reason: "group_unavailable" })
-  const beforeIds = new Set(current.keys.map((key) => String(key.id)))
-  let after, created
-  try {
-    const result = await createApiKey(groupsResult.auth, { name: inputs.keyName, groupId: group.id }, opts)
-    after = await readKeyList(result.auth, opts)
-    created = createdKey(after.keys, beforeIds, result.name, group.id)
-  } catch (error) {
-    if (!isAmbiguousMutation(error)) throw error
-    try { after = await readKeyList(current.auth, opts) } catch { after = null }
-    created = after ? createdKey(after.keys, beforeIds, String(inputs.keyName).trim(), group.id) : null
-    if (!created) throw new ApiError("key_create_ambiguous", "The API key may have been created, but the result could not be confirmed; refresh the site before retrying.", { status: error?.status, reason: "key_create_ambiguous" })
-  }
-  if (!created) throw new ApiError("key_create_missing", "The new API key was not found in the account key list.", { reason: "key_create_missing" })
-  for (const key of after.keys) {
-    if (key.groupId !== undefined && sameId(key.groupId, group.id)) {
-      if (!key.platform && group.platform) key.platform = group.platform
-      if (!key.groupName && group.name) key.groupName = group.name
-    }
-  }
-  const selected = selectBestKey(after.keys, created.id) || selectBestKey(after.keys)
-  if (!selected) throw new ApiError("no_valid_key", "The new key is not usable yet; enable it on the site and try again.", { reason: "no_valid_key" })
-  const routes = await buildModelRoutes(site, after.keys, protocol, opts)
-  return successResult(after.auth, after.keys, selected, { protocol, routes })
-}
-
-async function authorizeDelete(site, auth, inputs, protocol, opts) {
-  if (inputs?.deleteConfirm !== "yes") {
-    throw new ApiError("delete_not_confirmed", "API key deletion was not confirmed.", { reason: "delete_not_confirmed" })
-  }
-  if (inputs?.deleteKeyId === undefined || inputs?.deleteKeyId === null || !nonEmpty(String(inputs.deleteKeyId))) {
-    throw new ApiError("interactive_required", "An interactive API-key selection is required for deleting a key.", { reason: "interactive_required" })
-  }
-  const current = await readKeyList(auth, opts)
-  const target = current.keys.find((key) => sameId(key.id, inputs.deleteKeyId))
-  if (!target) throw new ApiError("key_missing", "The selected API key is no longer in the account key list.", { reason: "key_missing" })
-  if (!selectableKeyId(target.id)) throw new ApiError("invalid_key_id", "The selected API key cannot be deleted safely.", { reason: "invalid_key_id" })
-  const remaining = current.keys.filter((key) => !sameId(key.id, target.id) && key.usable)
-  if (!remaining.length) {
-    throw new ApiError("last_key", "Deleting this key would leave no usable model key; add another key first.", { reason: "last_key" })
-  }
-  let after
-  try {
-    const result = await deleteApiKey(current.auth, target.id, opts)
-    after = await readKeyList(result.auth, opts)
-  } catch (error) {
-    if (!isAmbiguousMutation(error) && !(error instanceof ApiError && error.status === 404)) throw error
-    try { after = await readKeyList(current.auth, opts) } catch { after = null }
-    if (!after || after.keys.some((key) => sameId(key.id, target.id))) {
-      throw new ApiError("key_delete_ambiguous", "The API key may not have been deleted; refresh the site before retrying.", { status: error?.status, reason: "key_delete_ambiguous" })
-    }
-  }
-  if (after.keys.some((key) => sameId(key.id, target.id))) {
-    throw new ApiError("key_delete_ambiguous", "The API key is still present after deletion.", { reason: "key_delete_ambiguous" })
-  }
-  const selected = selectBestKey(after.keys)
-  if (!selected) throw new ApiError("no_valid_key", "No usable Sub2API model API key remains.", { reason: "no_valid_key" })
-  const routes = await buildModelRoutes(site, after.keys, protocol, opts)
-  return successResult(after.auth, after.keys, selected, { protocol, routes })
-}
-
-async function listsForAsk(inputs) {
-  const site = normalizeSite(inputs?.site)
-  const auth = await login(site, inputs?.email, inputs?.password, {})
-  let keys, groups, keyError, groupError, current = auth
-  try {
-    const result = await readKeyList(current)
-    keys = result.keys
-    current = result.auth
-  } catch (error) { keyError = error }
-  try {
-    const result = await readAvailableGroups(current)
-    groups = result.groups
-  } catch (error) { groupError = error }
-  return { keys, groups, keyError, groupError }
-}
-
 const PROMPTS = [
   {
     type: "text", key: "site", message: "Sub2API 站点地址（根地址，不含 /api/v1 或 /v1）",
@@ -655,8 +526,7 @@ const PROMPTS = [
     validate: (value) => String(value ?? "") ? undefined : "请输入登录密码",
   },
   {
-    type: "select", key: "operation",
-    message: "API Key 操作（use 保持现有行为；add/delete 会重新登录并替换该账户的插件凭据）",
+    type: "select", key: "operation", message: "API Key 操作（仅同步现有 Key，不创建或删除）",
     options: OPERATION_OPTIONS,
   },
   {
@@ -673,6 +543,20 @@ function siteOf(auth) {
   const legacy = meta(auth, "baseURL") ?? meta(auth, "baseUrl") ?? meta(auth, "url")
   if (!legacy) return ""
   try { return normalizeSite(legacy) } catch { return "" }
+}
+
+function endpointMetadata(site, inputs) {
+  const fields = [
+    ["usagePath", "usageUrl"],
+    ["checkinStatusPath", "checkinStatusUrl"],
+    ["checkinClaimPath", "checkinClaimUrl"],
+  ]
+  const metadata = {}
+  for (const [pathField, urlField] of fields) {
+    const value = nonEmpty(inputs?.[pathField]) ? inputs[pathField] : inputs?.[urlField]
+    if (nonEmpty(value)) metadata[pathField] = normalizeEndpointPath(site, value)
+  }
+  return metadata
 }
 
 const AT_PROMPTS = [
@@ -695,6 +579,9 @@ const AT_PROMPTS = [
     message: "模型接口协议（auto：Anthropic→Messages，OpenAI/Grok→Responses，其他→Chat）",
     options: PROTOCOL_OPTIONS,
   },
+  { type: "text", key: "usagePath", message: "余额查询 URL/路径（可留空使用默认路径）" },
+  { type: "text", key: "checkinStatusPath", message: "签到状态 URL/路径（可留空使用默认路径）" },
+  { type: "text", key: "checkinClaimPath", message: "签到领取 URL/路径（可留空使用默认路径）" },
 ]
 const AT_PROMPT_BY_KEY = Object.fromEntries(AT_PROMPTS.map((prompt) => [prompt.key, prompt]))
 
@@ -724,73 +611,18 @@ export default async function Sub2APIPlugin(input) {
             if (!nonEmpty(answers.site)) return PROMPT_BY_KEY.site
             if (!nonEmpty(answers.email) || !String(answers.email).includes("@")) return PROMPT_BY_KEY.email
             if (!nonEmpty(answers.password)) return PROMPT_BY_KEY.password
-            if (!OPERATIONS.has(answers.operation)) return PROMPT_BY_KEY.operation
+            if (answers.operation !== undefined && operationChoice(answers.operation) !== "read") return PROMPT_BY_KEY.operation
+            if (answers.operation === undefined) return PROMPT_BY_KEY.operation
             if (!PROTOCOLS.has(answers.protocol)) return PROMPT_BY_KEY.protocol
-            const operation = operationChoice(answers.operation)
-            if (operation === "use") return null
-            try {
-              if (operation === "add") {
-                if (answers.groupId === undefined || answers.groupId === null || !nonEmpty(String(answers.groupId))) {
-                  const { groups, groupError } = await listsForAsk(answers)
-                  if (groupError) throw groupError
-                  if (!groups?.length) throw new ApiError("no_group", "This account has no available Sub2API groups.", { reason: "no_group" })
-                  return {
-                    type: "select", key: "groupId", message: "选择新 API Key 所属分组",
-                    options: groups.map((group) => ({ label: groupOptionLabel(group), value: String(group.id) })),
-                  }
-                }
-                if (!nonEmpty(answers.keyName)) {
-                  return {
-                    type: "text", key: "keyName", message: "新 API Key 名称（仅用于区分，不会显示 Key 明文）",
-                    placeholder: "magpie",
-                    validate: (value) => {
-                      const text = String(value ?? "").trim()
-                      if (!text || text.length > 120) return "请输入 1–120 个字符的名称"
-                      if (/[\u0000-\u001f\u007f]/.test(text)) return "名称不能包含控制字符"
-                      return undefined
-                    },
-                  }
-                }
-                return null
-              }
-              if (operation === "delete") {
-                if (answers.deleteKeyId === undefined || answers.deleteKeyId === null || !nonEmpty(String(answers.deleteKeyId))) {
-                  const { keys, keyError } = await listsForAsk(answers)
-                  if (keyError) throw keyError
-                  const selectable = (keys ?? []).filter((key) => selectableKeyId(key.id))
-                  if (!selectable.length) throw new ApiError("no_key", "This account has no API keys that can be deleted here.", { reason: "no_key" })
-                  return {
-                    type: "select", key: "deleteKeyId", message: "选择要删除的 API Key（只显示名称、分组和编号，不显示 Key 明文）",
-                    options: selectable.map((key) => ({ label: keyOptionLabel(key), value: String(key.id) })),
-                  }
-                }
-                if (answers.deleteConfirm !== "yes" && answers.deleteConfirm !== "no") {
-                  return {
-                    type: "select", key: "deleteConfirm",
-                    message: "确认删除？这会在 Sub2API 站点上立即删除该 API Key，可能影响使用同一 Key 的其他应用。",
-                    options: DELETE_CONFIRM_OPTIONS,
-                  }
-                }
-                return null
-              }
-            } catch (error) {
-              throw askMessage(error)
-            }
             return null
           },
           async authorize(inputs, { signal } = {}) {
             try {
               const site = normalizeSite(inputs?.site)
-              const operation = operationChoice(inputs?.operation)
+              if (operationChoice(inputs?.operation) !== "read") return { type: "failed", error: "Only read-only API key synchronization is supported." }
               const protocol = protocolChoice(inputs?.protocol)
-              if (operation === "delete" && inputs?.deleteConfirm !== "yes") {
-                return { type: "failed", error: "API key deletion was not confirmed." }
-              }
               const auth = await login(site, inputs?.email, inputs?.password, { signal })
-              if (operation === "use") return await authorizeUse(site, auth, protocol, { signal })
-              if (operation === "add") return await authorizeAdd(site, auth, inputs, protocol, { signal })
-              if (operation === "delete") return await authorizeDelete(site, auth, inputs, protocol, { signal })
-              return { type: "failed", error: "Unsupported API key operation." }
+              return await authorizeUse(site, auth, protocol, { signal })
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
             }
@@ -807,6 +639,9 @@ export default async function Sub2APIPlugin(input) {
             if (!nonEmpty(answers.accessToken)) return AT_PROMPT_BY_KEY.accessToken
             if (answers.refreshToken === undefined) return AT_PROMPT_BY_KEY.refreshToken
             if (!PROTOCOLS.has(answers.protocol)) return AT_PROMPT_BY_KEY.protocol
+            if (answers.usagePath === undefined) return AT_PROMPT_BY_KEY.usagePath
+            if (answers.checkinStatusPath === undefined) return AT_PROMPT_BY_KEY.checkinStatusPath
+            if (answers.checkinClaimPath === undefined) return AT_PROMPT_BY_KEY.checkinClaimPath
             return null
           },
           async authorize(inputs, { signal } = {}) {
@@ -815,12 +650,13 @@ export default async function Sub2APIPlugin(input) {
               const accessToken = String(inputs?.accessToken ?? "").trim()
               if (!accessToken) throw new ApiError("invalid_input", "Access token is required.", { reason: "invalid_input" })
               const refreshToken = String(inputs?.refreshToken ?? "").trim()
-              const auth = {
+              let auth = {
                 type: "api",
                 key: "",
-                metadata: { site, accessToken, ...(refreshToken ? { refreshToken } : {}) },
+                metadata: { site, accessToken, ...(refreshToken ? { refreshToken } : {}), ...endpointMetadata(site, inputs) },
               }
               const me = await authenticatedRequest(auth, "/api/v1/auth/me", { signal })
+              auth = me.auth
               const user = isObject(me?.data) ? me.data : {}
               const email = nonEmpty(user.email) ? user.email : (nonEmpty(user.username) ? user.username : site)
               auth.metadata.email = email
@@ -910,6 +746,5 @@ export default async function Sub2APIPlugin(input) {
 export const _internal = {
   protocolChoice, operationChoice, protocolNpm, protocolForAuth, protocolFromUrl,
   modelRequest, runModelRequest, selectRouteForRequest, parseNamespacedApiId,
-  keyOptionLabel, groupOptionLabel, savedApiKeys, catalogFromSources,
-  safeMessage, MODEL_DEFAULTS,
+  savedApiKeys, catalogFromSources, safeMessage, MODEL_DEFAULTS,
 }

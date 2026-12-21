@@ -2,10 +2,9 @@
 export const ID = 'sub2api';
 const LOGIN_PATH = '/api/v1/auth/login', REFRESH_PATH = '/api/v1/auth/refresh', ME_PATH = '/api/v1/auth/me';
 const CHECKIN_STATUS_PATH = '/api/v1/redeem/checkin/status', CHECKIN_PATH = '/api/v1/redeem/checkin';
-const KEYS_PATH = '/api/v1/keys', GROUPS_PATH = '/api/v1/groups/available';
+const KEYS_PATH = '/api/v1/keys';
 const CRED_FIELDS = ['site', 'email', 'username', 'password', 'accessToken', 'refreshToken', 'expiresAt'];
 const DEFAULT_TIMEOUT = 10_000, CHECKIN_BUDGET = 24_000, USAGE_BUDGET = 24_000, KEYS_BUDGET = 20_000;
-const GROUPS_BUDGET = 15_000, MUTATION_BUDGET = 20_000;
 const MAX_BODY = 2 * 1024 * 1024, KEYS_PAGE_SIZE = 100, KEYS_MAX_PAGES = 10;
 export const MAX_SAVED_KEYS = 32;
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -53,12 +52,37 @@ function safePath(path) {
   for (const segment of path.split('/').slice(1)) if (segment === '.' || segment === '..') badPath();
   return path;
 }
-function endpoint(site, path) {
+function endpoint(site, path, rootRelative = false) {
   const canonical = normalizeSite(site), safe = safePath(path);
-  const base = new URL(canonical), full = new URL(canonical + safe);
-  const prefix = base.pathname === '/' ? '' : base.pathname;
-  if (full.origin !== base.origin || full.pathname !== prefix + safe || full.search || full.hash) badPath();
+  const base = new URL(canonical), prefix = rootRelative ? '' : (base.pathname === '/' ? '' : base.pathname);
+  const full = rootRelative ? new URL(safe, base.origin) : new URL(canonical + safe);
+  if (full.origin !== base.origin || full.pathname !== (rootRelative ? safe : prefix + safe) || full.search || full.hash) badPath();
   return { url: full, base, prefix };
+}
+
+export function normalizeEndpointPath(site, value) {
+  const base = new URL(normalizeSite(site));
+  if (typeof value !== 'string') badPath();
+  const raw = value.trim();
+  if (!raw || raw.length > 2048 || /[?#\\\\%\u0000-\u001f\u007f]/.test(raw)) badPath();
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(raw)) {
+    const match = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?$/.exec(raw);
+    if (!match) badPath();
+    const path = safePath(match[1] || '/');
+    let url;
+    try { url = new URL(raw); } catch { badPath(); }
+    if (url.origin !== base.origin || url.username || url.password || url.search || url.hash || url.pathname !== path) badPath();
+    return path;
+  }
+  return safePath(raw);
+}
+
+function configuredEndpoint(auth, site, pathField, urlField, fallback) {
+  const direct = authField(auth, pathField), url = authField(auth, urlField);
+  const value = nonEmpty(direct) ? direct : nonEmpty(url) ? url : undefined;
+  return value === undefined
+    ? { path: fallback, rootRelative: false }
+    : { path: normalizeEndpointPath(site, value), rootRelative: true };
 }
 function responseInScope(response, base, prefix) {
   if (!nonEmpty(response.url)) return true;
@@ -177,7 +201,7 @@ async function readBoundedBody(response, onError, controller) {
   return { text: '', contentType };
 }
 export async function request(site, path, opts = {}) {
-  const { url, base, prefix } = endpoint(site, path);
+  const { url, base, prefix } = endpoint(site, path, opts.rootRelative === true);
   if (opts.format !== undefined && opts.format !== 'openai') throw new ApiError('invalid_format', 'The response format is not supported.', { reason: 'invalid_format' });
   url.search = querySuffix(opts.query);
   const method = String(opts.method || 'GET').toUpperCase();
@@ -355,7 +379,7 @@ export async function ensureSession(auth, opts = {}) {
 }
 function requestAuth(auth, path, opts) {
   const creds = credentials(auth);
-  return request(creds.site, path, { token: creds.accessToken, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty });
+  return request(creds.site, path, { token: creds.accessToken, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, rootRelative: opts.rootRelative });
 }
 export async function authenticatedRequest(auth, path, opts = {}) {
   safePath(path);
@@ -390,39 +414,6 @@ function safeLabel(value, max = 80) {
     .trim()
     .slice(0, max);
 }
-function keyName(value) {
-  const name = typeof value === 'string' ? value.trim() : '';
-  if (!name || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) {
-    throw new ApiError('invalid_key_name', 'The API key name is invalid.', { reason: 'invalid_key_name' });
-  }
-  return name;
-}
-function groupKeyId(value) {
-  const id = safeKeyId(value);
-  if (id === null) throw new ApiError('invalid_group', 'The group selection is invalid.', { reason: 'invalid_group' });
-  if (typeof id === 'string' && /^\d{1,15}$/.test(id) && Number.isSafeInteger(Number(id))) return Number(id);
-  return id;
-}
-function groupList(data) {
-  if (Array.isArray(data)) return data;
-  if (isObject(data)) {
-    for (const key of ['items', 'groups', 'list', 'data']) if (Array.isArray(data[key])) return data[key];
-  }
-  return null;
-}
-function groupValue(item) {
-  if (!isObject(item)) return null;
-  const id = safeKeyId(item.id);
-  if (id === null) return null;
-  const name = safeLabel(item.name, 80);
-  const platform = nonEmpty(item.platform) ? safeLabel(item.platform, 40) : undefined;
-  if (item.status !== undefined && item.status !== null) {
-    const status = typeof item.status === 'string' ? item.status.toLowerCase() : item.status;
-    if (status !== 'active' && status !== 1) return null;
-  }
-  return { id, name: name || `#${id}`, ...(platform ? { platform } : {}) };
-}
-
 function parseKeyItem(item) {
   if (!isObject(item)) return null;
   const id = safeKeyId(item.id);
@@ -547,59 +538,6 @@ export async function readModelKey(auth, opts = {}) {
   return { key: selected.key, id: selected.id, name: selected.name, ...(selected.platform ? { platform: selected.platform } : {}) };
 }
 
-function groupsError(error) {
-  if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.reason === 'unsupported')) {
-    return new ApiError('groups_unsupported', 'Sub2API group listing is not supported by this server.', { status: error.status, reason: 'unsupported' });
-  }
-  if (error instanceof ApiError && (error.status === 401 || error.code === 'session_expired' || error.code === 'credentials')) {
-    return new ApiError('groups_unavailable', 'Sub2API sign-in expired while reading groups.', { status: 401, reason: 'credentials' });
-  }
-  return new ApiError('groups_unavailable', 'Sub2API groups could not be read.', { status: error?.status, reason: 'groups_unavailable' });
-}
-
-export async function readAvailableGroups(auth, opts = {}) {
-  const signal = withBudget(opts.signal, GROUPS_BUDGET), scoped = { ...opts, signal };
-  let result;
-  try { result = await authenticatedRequest(auth, GROUPS_PATH, scoped); } catch (error) { throw groupsError(error); }
-  const list = groupList(result.data);
-  if (!list) throw new ApiError('groups_unsupported', 'Sub2API returned an unsupported group list.', { reason: 'groups_unsupported' });
-  const byId = new Map();
-  for (const item of list) {
-    const group = groupValue(item);
-    if (group && !byId.has(String(group.id))) byId.set(String(group.id), group);
-  }
-  const groups = [...byId.values()].sort((a, b) => {
-    const an = Number(a.id), bn = Number(b.id);
-    if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
-    return String(a.id).localeCompare(String(b.id));
-  });
-  return { groups, auth: result.auth };
-}
-
-export async function createApiKey(auth, input, opts = {}) {
-  const name = keyName(input?.name);
-  const groupId = groupKeyId(input?.groupId);
-  const signal = withBudget(opts.signal, MUTATION_BUDGET), scoped = { ...opts, signal };
-  const result = await authenticatedRequest(auth, KEYS_PATH, {
-    ...scoped, method: 'POST', body: { name, group_id: groupId }, allowEmpty: true, noReplay: true,
-  });
-  return { data: result.data, auth: result.auth, name, groupId };
-}
-
-export async function deleteApiKey(auth, id, opts = {}) {
-  const keyId = safeKeyId(id);
-  if (keyId === null) throw new ApiError('invalid_key_id', 'The selected API key is invalid.', { reason: 'invalid_key_id' });
-  const signal = withBudget(opts.signal, MUTATION_BUDGET), scoped = { ...opts, signal };
-  const result = await authenticatedRequest(auth, `${KEYS_PATH}/${String(keyId)}`, {
-    ...scoped, method: 'DELETE', allowEmpty: true, noReplay: true,
-  });
-  return { data: result.data, auth: result.auth };
-}
-
-export function isAmbiguousMutation(error) {
-  return ambiguousMutation(error);
-}
-
 export function savedApiKeys(auth, limit = MAX_SAVED_KEYS) {
   const source = authField(auth, 'apiKeys');
   const activeKey = typeof auth?.key === 'string' ? auth.key.trim() : '';
@@ -702,7 +640,7 @@ function checkinFailure(error, phase) {
   if (['network', 'timeout', 'redirect', 'transient'].includes(err.code) || err.status >= 500) return { outcome: 'failed', message: 'Check-in could not be completed due to a server or network problem.' };
   return { outcome: 'failed', message: 'Check-in was not completed.' };
 }
-function ambiguousMutation(error) {
+function ambiguousClaim(error) {
   return error instanceof ApiError && Boolean(error.status >= 500 || ['network', 'timeout', 'redirect'].includes(error.code) || ((error.code === 'invalid_response' || error.code === 'body_too_large') && error.status >= 200));
 }
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -721,26 +659,26 @@ function siteClaimData(data) {
   if (typeof reward !== 'number' || !Number.isFinite(reward) || reward < 0) return null;
   return { reward };
 }
-const PRO_CHECKIN = { path: CHECKIN_STATUS_PATH, parseStatus: checkinStatus, parseClaim: claimData };
-const SITE_CHECKIN = { path: CHECKIN_PATH, parseStatus: siteCheckinStatus, parseClaim: siteClaimData };
+const PRO_CHECKIN = { path: CHECKIN_STATUS_PATH, rootRelative: false, parseStatus: checkinStatus, parseClaim: claimData };
+const SITE_CHECKIN = { path: CHECKIN_PATH, rootRelative: false, parseStatus: siteCheckinStatus, parseClaim: siteClaimData };
 const statusUnsupported = (error) => error instanceof ApiError && (error.status === 404 || error.status === 405);
-async function readCheckinStatus(auth, opts) {
+async function readCheckinStatus(auth, opts, sources) {
   let current;
   try { current = await ensureSession(auth, opts); } catch (error) { return { failure: checkinFailure(error, 'status') }; }
   try {
-    const result = await authenticatedRequest(current, CHECKIN_STATUS_PATH, opts);
+    const result = await authenticatedRequest(current, sources.pro.path, { ...opts, rootRelative: sources.pro.rootRelative });
     const status = checkinStatus(result.data);
     return status
-      ? { source: PRO_CHECKIN, status, auth: result.auth }
+      ? { source: sources.pro, status, auth: result.auth }
       : { failure: { outcome: 'failed', message: 'Check-in status was malformed.' } };
   } catch (error) {
     if (!statusUnsupported(error)) return { failure: checkinFailure(error, 'status') };
   }
   try {
-    const result = await authenticatedRequest(current, CHECKIN_PATH, opts);
+    const result = await authenticatedRequest(current, sources.site.path, { ...opts, rootRelative: sources.site.rootRelative });
     const status = siteCheckinStatus(result.data);
     return status
-      ? { source: SITE_CHECKIN, status, auth: result.auth }
+      ? { source: sources.site, status, auth: result.auth }
       : { failure: { outcome: 'failed', message: 'Check-in status was malformed.' } };
   } catch (error) {
     return { failure: checkinFailure(error, 'status') };
@@ -748,27 +686,38 @@ async function readCheckinStatus(auth, opts) {
 }
 async function rereadCheckin(auth, opts, source) {
   let data;
-  try { data = (await authenticatedRequest(auth, source.path, opts)).data; } catch { return null; }
+  try { data = (await authenticatedRequest(auth, source.path, { ...opts, rootRelative: source.rootRelative })).data; } catch { return null; }
   const status = source.parseStatus(data);
   if (!status || status.checked_in_today !== true) return null;
   return withCredit({ outcome: 'done', message: 'Check-in completed; the server shows today as already signed in.' }, creditValue(status.reward_amount));
 }
 const doneFromStatus = (status) => withCredit({ outcome: 'done', message: 'Already checked in today.' }, creditValue(status.reward_amount));
 export async function checkinOnce(auth, opts = {}) {
+  const site = credentials(auth).site;
+  let sources;
+  try {
+    const status = configuredEndpoint(auth, site, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
+    const claim = configuredEndpoint(auth, site, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
+    sources = {
+      pro: { ...PRO_CHECKIN, path: status.path, rootRelative: status.rootRelative },
+      site: { ...SITE_CHECKIN, path: claim.path, rootRelative: claim.rootRelative },
+      claim,
+    };
+  } catch (error) { return checkinFailure(error, 'status'); }
   const signal = withBudget(opts.signal, CHECKIN_BUDGET), scoped = { ...opts, signal };
-  const read = await readCheckinStatus(auth, scoped);
+  const read = await readCheckinStatus(auth, scoped, sources);
   if (read.failure) return read.failure;
   const { source, status } = read, current = read.auth;
   if (status.checked_in_today === true && status.doneFirst === true) return doneFromStatus(status);
   if (status.enabled !== true) return { outcome: 'ineligible', message: 'Daily check-in is disabled for this account.' };
   if (status.checked_in_today === true) return doneFromStatus(status);
   let response;
-  try { response = await authenticatedRequest(current, CHECKIN_PATH, { ...scoped, method: 'POST', body: undefined }); } catch (error) {
+  try { response = await authenticatedRequest(current, sources.claim.path, { ...scoped, rootRelative: sources.claim.rootRelative, method: 'POST', body: undefined }); } catch (error) {
     if (error instanceof ApiError && error.status === 409 && error.serverCode === 409 && error.reason === 'already_done') {
       return { outcome: 'done', message: 'Already checked in today.' };
     }
     const failed = checkinFailure(error, 'claim');
-    if (!ambiguousMutation(error) || failed.signIn) return failed;
+    if (!ambiguousClaim(error) || failed.signIn) return failed;
     return await rereadCheckin(current, scoped, source) || { outcome: 'failed', message: 'Check-in could not be confirmed.' };
   }
   const claimed = source.parseClaim(response.data);
@@ -784,9 +733,12 @@ function usageError(error) {
   return { error: err.message, windows: [] };
 }
 export async function usageOnce(auth, opts = {}) {
-  const signal = withBudget(opts.signal, USAGE_BUDGET), scoped = { ...opts, signal };
+  const site = credentials(auth).site;
+  let target;
+  try { target = configuredEndpoint(auth, site, 'usagePath', 'usageUrl', ME_PATH); } catch (error) { return usageError(error); }
+  const signal = withBudget(opts.signal, USAGE_BUDGET), scoped = { ...opts, signal, rootRelative: target.rootRelative };
   let data;
-  try { data = (await authenticatedRequest(auth, ME_PATH, scoped)).data; } catch (error) { return usageError(error); }
+  try { data = (await authenticatedRequest(auth, target.path, scoped)).data; } catch (error) { return usageError(error); }
   if (!isObject(data)) return { error: 'The account response was invalid.', windows: [] };
   const balance = data.balance;
   if (typeof balance !== 'number' || !Number.isFinite(balance)) return { error: 'Wallet balance is unavailable.', windows: [] };

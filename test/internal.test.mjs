@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ID, ApiError, normalizeSite, request, login, ensureSession,
+  ID, ApiError, normalizeSite, normalizeEndpointPath, request, login, ensureSession,
   authenticatedRequest, checkinOnce, usageOnce, accountInfo, meta, readModelKey,
-  readKeyList, readAvailableGroups, createApiKey, deleteApiKey, savedApiKeys,
-  savedKeyRecords
+  readKeyList, savedApiKeys, savedKeyRecords
 } from '../internal.mjs';
 
 const SITE = 'https://api.example.test';
@@ -904,6 +903,64 @@ test('usageOnce reports expired sign-in without inventing balance or windows', a
   assert.deepEqual(result, { error: 'Sign-in is required.', windows: [], signIn: 'expired' });
   assert.equal(q.calls.length, 1);
 });
+
+test('configured endpoints accept same-origin root-relative paths and reject unsafe URL forms locally', async () => {
+  assert.equal(normalizeEndpointPath(SITE, '/wallet/current'), '/wallet/current');
+  assert.equal(normalizeEndpointPath(SITE, `${SITE}/wallet/current`), '/wallet/current');
+  for (const value of [
+    'https://other.example.test/wallet',
+    'https://user:password@api.example.test/wallet',
+    '/wallet?token=secret', '/wallet#fragment', '/wallet/../admin', '/wallet/%2e%2e/admin',
+    '/wallet\\admin', '//other.example.test/wallet', 'wallet/current', 'https://api.example.test/a/../b'
+  ]) {
+    assert.throws(() => normalizeEndpointPath(SITE, value), (error) => {
+      assert.equal(error.code, 'invalid_path');
+      assert.ok(!error.message.includes(value));
+      return true;
+    });
+  }
+
+  const balance = queue(envelope({ username: 'synthetic-user', balance: 4.25 }));
+  const result = await usageOnce(nestedAuth({ usageUrl: `${SITE}/wallet/current` }), { fetchImpl: balance.fetchImpl });
+  assert.equal(result.balance, '$4.25');
+  assert.equal(balance.calls[0].url, `${SITE}/wallet/current`);
+  assert.equal(balance.calls[0].init.method, 'GET');
+
+  const invalidBalance = queue();
+  const rejected = await usageOnce(nestedAuth({ usagePath: 'https://evil.example.test/wallet' }), { fetchImpl: invalidBalance.fetchImpl });
+  assert.deepEqual(rejected, { error: 'The request path is invalid.', windows: [] });
+  assert.equal(invalidBalance.calls.length, 0);
+});
+
+test('checkinOnce routes custom status and claim paths as same-origin root-relative requests', async () => {
+  const q = queue(
+    envelope(checkinStatus()),
+    envelope({ reward_amount: 0.25, new_balance: 10, checked_in_at: '2026-01-02T03:04:05Z', message: 'claimed' })
+  );
+  const auth = nestedAuth({
+    checkinStatusPath: '/v2/checkin/status',
+    checkinClaimUrl: `${SITE}/v2/checkin/claim`
+  });
+  const result = await checkinOnce(auth, { fetchImpl: q.fetchImpl });
+  assert.deepEqual(result, { outcome: 'claimed', credit: 0.25, message: 'Check-in claimed.' });
+  assert.deepEqual(q.calls.map((call) => call.url), [`${SITE}/v2/checkin/status`, `${SITE}/v2/checkin/claim`]);
+  assert.deepEqual(q.calls.map((call) => call.init.method), ['GET', 'POST']);
+
+  const invalid = queue();
+  const failure = await checkinOnce(nestedAuth({ checkinStatusUrl: 'https://evil.example.test/status' }), { fetchImpl: invalid.fetchImpl });
+  assert.equal(failure.outcome, 'failed');
+  assert.equal(invalid.calls.length, 0);
+});
+
+test('configured endpoint failures and account display never expose credentials', async () => {
+  const secret = 'RAW-ENDPOINT-ERROR-ACCESS-REFRESH-PASSWORD-KEY';
+  const q = queue(rejection(500, { code: 1, message: secret }));
+  const result = await usageOnce(nestedAuth({ usagePath: '/private/balance' }), { fetchImpl: q.fetchImpl });
+  assert.equal(JSON.stringify(result).includes(secret), false);
+  const shown = accountInfo(nestedAuth({ accessToken: TOKEN, refreshToken: REFRESH, password: PASSWORD }), 'Account');
+  const display = JSON.stringify(shown);
+  for (const credential of [TOKEN, REFRESH, PASSWORD, 'MODEL-KEY-DO-NOT-TOUCH']) assert.equal(display.includes(credential), false);
+});
 test('expiry parsing accepts numeric millis strings and renews malformed expiries', async () => {
   const auth = nestedAuth({ expiresAt: String(Date.now() + 3_600_000) });
   let q = queue();
@@ -1121,74 +1178,6 @@ test('readKeyList returns all keys with safe group metadata and keeps unusable r
   assert.equal(q.calls.length, 1);
 });
 
-test('readAvailableGroups parses the flat available-group array and rejects unsupported shapes', async () => {
-  const q = queue(envelope([
-    { id: 10, name: 'Group One', platform: 'anthropic', status: 'active' },
-    { id: 'g2', name: 'Group Two', platform: 'openai', status: 'active' },
-    { id: 10, name: 'Duplicate', platform: 'openai', status: 'active' },
-    { id: 30, name: 'Disabled', platform: 'openai', status: 'inactive' },
-    { id: null, name: 'No id', platform: 'openai' }
-  ]));
-  const result = await readAvailableGroups(nestedAuth(), { fetchImpl: q.fetchImpl });
-  assert.deepEqual(result.groups, [
-    { id: 10, name: 'Group One', platform: 'anthropic' },
-    { id: 'g2', name: 'Group Two', platform: 'openai' }
-  ]);
-  assert.equal(q.calls[0].url, `${SITE}/api/v1/groups/available`);
-
-  for (const response of [
-    envelope({ unexpected: [{ id: 1, name: 'Nested', platform: 'openai' }] }),
-    rejection(404, { code: 1, message: 'NOT_FOUND' })
-  ]) {
-    const bad = queue(response);
-    try {
-      await readAvailableGroups(nestedAuth(), { fetchImpl: bad.fetchImpl });
-      assert.fail('expected group parsing to fail');
-    } catch (error) {
-      assert.equal(error.code, 'groups_unsupported');
-    }
-  }
-});
-
-test('createApiKey sends only name and group_id and validates local input', async () => {
-  const q = queue(envelope({ id: 12, key: 'sk-synthetic-created' }));
-  const result = await createApiKey(nestedAuth(), { name: '  New key  ', groupId: 10 }, { fetchImpl: q.fetchImpl });
-  assert.equal(result.name, 'New key');
-  assert.equal(result.groupId, 10);
-  assert.equal(q.calls.length, 1);
-  assert.equal(q.calls[0].url, `${SITE}/api/v1/keys`);
-  assert.equal(q.calls[0].init.method, 'POST');
-  assert.equal(q.calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
-  assert.deepEqual(JSON.parse(q.calls[0].init.body), { name: 'New key', group_id: 10 });
-
-  const empty = queue();
-  for (const input of [{ name: '', groupId: 10 }, { name: 'Name', groupId: null }, { name: 'Name', groupId: 'bad group' }]) {
-    await assert.rejects(createApiKey(nestedAuth(), input, { fetchImpl: empty.fetchImpl }), (error) => {
-      assert.ok(error instanceof ApiError);
-      return true;
-    });
-  }
-  assert.equal(empty.calls.length, 0);
-});
-
-test('deleteApiKey uses DELETE and accepts an empty 204 without echoing the id', async () => {
-  const q = queue(new Response(null, { status: 204 }));
-  const result = await deleteApiKey(nestedAuth(), 12, { fetchImpl: q.fetchImpl });
-  assert.equal(result.data, null);
-  assert.equal(q.calls.length, 1);
-  assert.equal(q.calls[0].url, `${SITE}/api/v1/keys/12`);
-  assert.equal(q.calls[0].init.method, 'DELETE');
-  assert.equal(q.calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
-
-  const invalid = queue();
-  await assert.rejects(deleteApiKey(nestedAuth(), '../admin', { fetchImpl: invalid.fetchImpl }), (error) => {
-    assert.equal(error.code, 'invalid_key_id');
-    assert.ok(!error.message.includes('../admin'));
-    return true;
-  });
-  assert.equal(invalid.calls.length, 0);
-});
-
 test('savedApiKeys upgrades legacy auth and filters unsafe or expired metadata keys', () => {
   const legacy = savedApiKeys(nestedAuth());
   assert.equal(legacy.length, 1);
@@ -1222,21 +1211,6 @@ test('savedApiKeys upgrades legacy auth and filters unsafe or expired metadata k
   assert.equal(records[0].active, true);
 });
 
-test('key mutation errors never echo raw keys or names', async () => {
-  const secret = 'RAW-CREATE-MARKER-SECRET';
-  const q = queue(rejection(400, { code: 1, message: secret }));
-  await assert.rejects(createApiKey(nestedAuth(), { name: 'Safe name', groupId: 10 }, { fetchImpl: q.fetchImpl }), (error) => {
-    assertSafe(error, [secret]);
-    return true;
-  });
-
-  const del = queue(rejection(500, { code: 1, message: secret }));
-  await assert.rejects(deleteApiKey(nestedAuth(), 12, { fetchImpl: del.fetchImpl }), (error) => {
-    assertSafe(error, [secret]);
-    return true;
-  });
-});
-
 test('savedKeyRecords caps stored keys at MAX_SAVED_KEYS and keeps the active key first', () => {
   const keys = Array.from({ length: 40 }, (_, index) => ({
     id: index + 1,
@@ -1261,19 +1235,4 @@ test('savedApiKeys never resurrects auth.key when an apiKeys array exists', () =
   });
   expired.key = 'sk-synthetic-expired-active';
   assert.deepEqual(savedApiKeys(expired), []);
-});
-
-test('create and delete mutations do not replay after a 401', async () => {
-  for (const [name, run] of [
-    ['create', (opts) => createApiKey(nestedAuth(), { name: 'Synthetic', groupId: 10 }, opts)],
-    ['delete', (opts) => deleteApiKey(nestedAuth(), 12, opts)]
-  ]) {
-    const q = queue(rejection(401, { code: 1, message: 'expired' }));
-    await assert.rejects(run({ fetchImpl: q.fetchImpl }), (error) => {
-      assertSafe(error);
-      assert.equal(error.code, 'session_expired');
-      return true;
-    });
-    assert.equal(q.calls.length, 1, `${name} must not replay`);
-  }
 });
