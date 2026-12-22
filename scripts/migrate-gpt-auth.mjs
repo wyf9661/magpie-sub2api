@@ -2,16 +2,13 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+// 只迁移已经拿到完整控制面证据的站点。没有可验证 Key/余额/签到契约的站点
+// 必须继续留在 GPT 插件，不能因为“看起来像 Sub2API”就自动转换。
 const SITE_SPECS = {
   xingchi: {
     root: 'https://api.xingchiapi.com', provider: 'sub2api-xingchi',
     userAgent: 'codex_cli_rs/0.177.4 (Linux; x86_64)',
     checkinFormat: 'panel', status: '/api/v1/user/checkin', claim: '/api/v1/user/checkin',
-  },
-  omniai: {
-    root: 'https://sub.omniai.cc', provider: 'sub2api-omniai',
-    userAgent: 'codex_cli_rs/0.177.4 (Linux; x86_64)',
-    checkinFormat: 'custom', status: '/api/checkin/status', claim: '/api/checkin',
   },
   openminds: {
     root: 'https://openminds.one', provider: 'sub2api-openminds',
@@ -38,7 +35,9 @@ const SITE_SPECS = {
   },
 }
 
-const byKey = new Map(Object.keys(SITE_SPECS).map((site) => [site, site]))
+const BLOCKED_SITES = Object.freeze({
+  omniai: '只读核对时模型、余额和签到接口均返回 403，暂未确认可迁移契约。',
+})
 const args = process.argv.slice(2)
 const argValue = (name) => {
   const index = args.indexOf(name)
@@ -52,12 +51,16 @@ const providersPath = argValue('--providers') ?? join(configDir, 'providers.json
 const settingsPath = argValue('--settings') ?? join(configDir, 'settings.json')
 
 function object(value) { return value && typeof value === 'object' && !Array.isArray(value) ? value : {} }
-function siteFor(key, record) {
+function candidateSiteFor(key, record) {
   const metadataSite = record?.metadata?.site
-  if (typeof metadataSite === 'string' && SITE_SPECS[metadataSite]) return metadataSite
-  if (SITE_SPECS[key]) return key
+  if (typeof metadataSite === 'string' && (SITE_SPECS[metadataSite] || BLOCKED_SITES[metadataSite])) return metadataSite
+  if (SITE_SPECS[key] || BLOCKED_SITES[key]) return key
   const base = key.split('#', 1)[0]
-  return SITE_SPECS[base] ? base : ''
+  return SITE_SPECS[base] || BLOCKED_SITES[base] ? base : ''
+}
+function siteFor(key, record) {
+  const site = candidateSiteFor(key, record)
+  return SITE_SPECS[site] ? site : ''
 }
 function numberId(value) {
   const n = Number(value)
@@ -151,12 +154,19 @@ function convert(sourceKey, source) {
 
 const all = JSON.parse(await readFile(inputPath, 'utf8'))
 const converted = []
+const skipped = []
 const migratedSourceKeys = new Set()
 for (const [key, record] of Object.entries(all)) {
+  const candidate = candidateSiteFor(key, record)
   const result = convert(key, record)
-  if (!result) continue
-  converted.push({ sourceKey: key, ...result })
-  migratedSourceKeys.add(key)
+  if (result) {
+    converted.push({ sourceKey: key, ...result })
+    migratedSourceKeys.add(key)
+    continue
+  }
+  if (candidate && BLOCKED_SITES[candidate]) {
+    skipped.push({ sourceKey: key, site: candidate, reason: BLOCKED_SITES[candidate] })
+  }
 }
 const next = { ...all }
 for (const item of converted) {
@@ -204,6 +214,7 @@ async function writeAtomic(path, value) {
 const summary = {
   apply, inputPath, outputPath, providersPath, settingsPath, migratedRecords: converted.length, sites,
   providers: [...new Set(converted.map((item) => item.provider))].sort(),
+  skippedRecords: skipped,
   routeFiles: { providers: Boolean(rewrittenProviders), settings: Boolean(rewrittenSettings) },
   records: converted.map(({ sourceKey, targetKey, site, provider, keyCount, modelRouteCount }) => ({ sourceKey, targetKey, site, provider, keyCount, modelRouteCount })),
 }

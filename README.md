@@ -59,7 +59,9 @@ node scripts/migrate-gpt-auth.mjs --config-dir /data/magpie/config
 node scripts/migrate-gpt-auth.mjs --config-dir /data/magpie/config --apply
 ```
 
-脚本会把 GPT 的分组 Key、AT/RT、Responses 协议、User-Agent、余额统计路径和签到格式转换到独立的 `sub2api-*` provider，并同步活动路由组。它只复制已有 Key，不创建、删除或修改上游 Key；应用前应先确认 dry-run 的站点和 Key 数量。
+脚本会把已完成兼容性核对的 GPT 站点的分组 Key、AT/RT、Responses 协议、User-Agent、余额统计路径和签到格式转换到独立的 `sub2api-*` provider，并同步活动路由组。它只复制已有 Key，不创建、删除或修改上游 Key；应用前应先确认 dry-run 的站点、Key 数量和 `skippedRecords`。
+
+迁移白名单是保守的：当前 `omniai` 因模型、余额和签到接口的只读请求均返回 403，会明确列在 `skippedRecords` 中并继续留在 GPT 插件；脚本不会把它误迁移。
 
 ## 安装
 
