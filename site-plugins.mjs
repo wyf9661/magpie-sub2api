@@ -1,4 +1,4 @@
-# One named export is one Magpie provider hook. Sub2API site accounts are
+// One named export is one Magpie provider hook. Sub2API site accounts are
 // discovered from plugin-auth.json at load time, just like NewAPI's bounded
 // site slots.
 import { _internal } from './index.mjs'
