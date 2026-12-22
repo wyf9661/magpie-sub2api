@@ -1,8 +1,14 @@
 # magpie-sub2api-at
 
-把 Sub2API 站点接成 Magpie 的模型 provider：**账号级登录**（访问令牌 AT 或邮箱密码），
-**只读同步账号下已有 API Key**（不会创建、删除或修改上游 Key），读取钱包余额并按 Key
-的分组合并模型，保留每日签到钩子，并支持按站点配置余额查询与签到端点路径。
+把每个 Sub2API 站点注册为 Magpie 的**独立供应商列表项**：每个站点拥有自己的 provider ID、账号登录、模型目录、余额、签到和请求路由；首次兼容旧账号的站点继续使用 `sub2api`，后续站点使用 `sub2api-site-*`。账号级登录支持访问令牌 AT 或邮箱密码，**只读同步账号下已有 API Key**（不会创建、删除或修改上游 Key）。
+
+## 站点与 provider
+
+- 入口通过具名 `site00`–`site99` 槽位读取 `plugin-auth.json` 中的站点，按站点 URL 分组并注册独立 provider；同一站点不会重复注册。额外保留一个 `sub2api-add` 槽位用于登录添加新站点。
+- 已存在的首个站点保留 provider ID `sub2api`，便于兼容旧路由；其他站点按 `sub2api-site-01`、`sub2api-site-02` 等独立展示。
+- 每个 provider 只接受绑定站点的登录输入；已绑定 provider 不允许通过登录表单改绑到另一个站点。
+- 站点 provider 使用 `single: true`，同一 provider 的重复登录复用该站点账号，不会把多个站点重新聚合到同一列表项。
+- 旧的 `sub2api#...` 认证记录会在对应站点槽位首次加载时迁移到该站点 provider ID；凭据仍由 Magpie 原生 auth store 保存。
 
 ## 功能
 

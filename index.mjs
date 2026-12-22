@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
 import {
   ApiError, ID, MAX_SAVED_KEYS, apiBase, authenticatedRequest, checkinOnce, login, meta,
   normalizeEndpointPath, normalizeSite, readKeyList, request, savedApiKeys, savedKeyRecords, usageOnce,
@@ -585,30 +587,179 @@ const AT_PROMPTS = [
 ]
 const AT_PROMPT_BY_KEY = Object.fromEntries(AT_PROMPTS.map((prompt) => [prompt.key, prompt]))
 
-export default async function Sub2APIPlugin(input) {
+const PROVIDER_RE = /^[a-z][a-z0-9-]{0,63}$/
+const MAX_SITE_SLOTS = 100
+
+function siteLabel(site) {
+  try {
+    const url = new URL(normalizeSite(site))
+    return `${LABEL} · ${url.host}${url.pathname === "/" ? "" : url.pathname}`
+  } catch {
+    return LABEL
+  }
+}
+
+function siteSlug(site) {
+  try {
+    const url = new URL(normalizeSite(site))
+    const host = url.hostname.replace(/[^a-z0-9-]+/gi, "-").replace(/^-+|-+$/g, "").toLowerCase()
+    const path = url.pathname.replace(/[^a-z0-9]+/gi, "-").replace(/^-+|-+$/g, "").toLowerCase()
+    return (host + (path ? `-${path}` : "")).slice(0, 48) || "site"
+  } catch {
+    return "site"
+  }
+}
+
+function derivedProviderId(site, used = new Set(), preferred) {
+  if (typeof preferred === "string" && PROVIDER_RE.test(preferred) && preferred.startsWith(`${ID}-`)) return preferred
+  const base = `${ID}-${siteSlug(site)}`
+  let candidate = base.slice(0, 64)
+  if (!used.has(candidate) && candidate !== ID) return candidate
+  const digest = createHash("sha256").update(normalizeSite(site)).digest("hex").slice(0, 8)
+  candidate = `${base.slice(0, 55)}-${digest}`
+  return candidate.slice(0, 64)
+}
+
+function authSite(record) {
+  const value = meta(record, "site")
+  if (!nonEmpty(value)) return ""
+  try { return normalizeSite(value) } catch { return "" }
+}
+
+async function readPluginAuth(directory) {
+  try {
+    const parsed = JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8"))
+    return isObject(parsed) ? parsed : {}
+  } catch { return {} }
+}
+
+function isSub2ApiAuthKey(key, record) {
+  const providerId = meta(record, "providerId")
+  const keyProvider = String(key).split("#", 1)[0]
+  return keyProvider === ID || keyProvider.startsWith(`${ID}-`) ||
+    (typeof providerId === "string" && (providerId === ID || providerId.startsWith(`${ID}-`)))
+}
+
+function preferredProviderId(group) {
+  const candidates = [
+    ...group.records.map(({ record }) => meta(record, "providerId")),
+    ...group.records.map(({ key }) => String(key).split("#", 1)[0]),
+  ]
+  return candidates.find((value) => typeof value === "string" && PROVIDER_RE.test(value) &&
+    (value === ID || value.startsWith(`${ID}-`)))
+}
+
+function nextSiteProviderId(used) {
+  for (let slot = 1; slot < MAX_SITE_SLOTS; slot++) {
+    const candidate = `${ID}-site-${String(slot).padStart(2, "0")}`
+    if (!used.has(candidate)) return candidate
+  }
+  return ""
+}
+
+async function siteRegistry(directory) {
+  const all = await readPluginAuth(directory)
+  const groups = new Map()
+  for (const [key, record] of Object.entries(all)) {
+    const site = authSite(record)
+    if (!site || !isSub2ApiAuthKey(key, record)) continue
+    const group = groups.get(site) ?? { site, records: [] }
+    group.records.push({ key, record })
+    groups.set(site, group)
+  }
+  const ordered = [...groups.values()].sort((a, b) => {
+    const aa = a.records.some((item) => item.key === ID) ? 0 : 1
+    const bb = b.records.some((item) => item.key === ID) ? 0 : 1
+    return aa - bb || a.site.localeCompare(b.site)
+  })
+  const used = new Set()
+  const entries = []
+  for (const group of ordered) {
+    let providerId = preferredProviderId(group)
+    if (!providerId || used.has(providerId)) {
+      providerId = group.records.some((item) => item.key === ID) && !used.has(ID) ? ID : nextSiteProviderId(used)
+    }
+    if (!providerId) break
+    used.add(providerId)
+    entries.push({ providerId, site: group.site, records: group.records })
+  }
+  if (!entries.length) entries.push({ providerId: ID, site: "", records: [], isAddSite: true })
+  else if (entries.length < MAX_SITE_SLOTS) {
+    const addProviderId = used.has("sub2api-add") ? nextSiteProviderId(used) : "sub2api-add"
+    if (addProviderId) entries.push({ providerId: addProviderId, site: "", records: [], isAddSite: true })
+  }
+  return entries.map((entry) => ({ ...entry, all: entries.filter((item) => !item.isAddSite) }))
+}
+
+async function siteAtSlot(directory, slot) {
+  if (typeof directory !== "string" || !directory) {
+    return Number(slot) === 0 ? { providerId: ID, site: "", records: [], isAddSite: true, all: [] } : null
+  }
+  if (!Number.isInteger(Number(slot)) || Number(slot) < 0 || Number(slot) >= MAX_SITE_SLOTS) return null
+  return (await siteRegistry(directory))[Number(slot)] ?? null
+}
+
+async function migrateLegacySiteAuth(input, entry) {
+  if (!entry?.records?.length || typeof input?.client?.auth?.set !== "function") return
+  for (const { key: sourceKey, record } of entry.records) {
+    const sourceProvider = String(sourceKey).split("#", 1)[0]
+    const suffix = sourceKey.startsWith(`${sourceProvider}#`) ? sourceKey.slice(sourceProvider.length) : ""
+    const targetKey = `${entry.providerId}${suffix}`
+    const existingMetadata = isObject(record.metadata) ? record.metadata : {}
+    if (sourceKey === targetKey && existingMetadata.providerId === entry.providerId) continue
+    const body = { ...record, metadata: { ...existingMetadata, providerId: entry.providerId } }
+    try {
+      await input.client.auth.set({ path: { id: targetKey }, body })
+      if (sourceKey !== targetKey) await input.client.auth.remove?.({ path: { id: sourceKey } })
+    } catch {}
+  }
+}
+
+function resolveSiteForSlot(value, fixedSite, providerId, registry) {
+  const site = fixedSite || normalizeSite(value)
+  if (fixedSite && value !== undefined && value !== null && value !== "" && normalizeSite(value) !== fixedSite) {
+    throw new ApiError("site_mismatch", "This provider is bound to a different Sub2API site.", { reason: "site_mismatch" })
+  }
+  const duplicate = registry?.find?.((entry) => entry.site && entry.site === site && entry.providerId !== providerId)
+  if (duplicate) throw new ApiError("site_already_added", `This site already has its own provider (${duplicate.providerId}).`, { reason: "site_already_added" })
+  return site
+}
+
+async function server(input, options = {}, slot = 0) {
+  const directory = typeof input?.directory === "string" && input.directory ? input.directory : ""
+  const registryEntries = directory ? await siteRegistry(directory) : [{ providerId: ID, site: "", records: [], isAddSite: true, all: [] }]
+  const entry = registryEntries[Number(slot)]
+  if (!entry) return {}
+  await migrateLegacySiteAuth(input, entry)
   const syncFlights = new Map()
+  const providerId = entry.providerId
+  const fixedSite = entry.site
+  const registry = entry.all ?? registryEntries.filter((item) => !item.isAddSite)
+  const promptsForSite = (prompts) => fixedSite ? prompts.filter((prompt) => prompt.key !== "site") : prompts
+  const resolveSite = (value) => resolveSiteForSlot(value, fixedSite, providerId, registry)
   return {
     config(config) {
       config.provider ??= {}
-      config.provider[ID] ??= {
-        name: LABEL,
+      config.provider[providerId] ??= {
+        name: fixedSite ? siteLabel(fixedSite) : LABEL,
         npm: "@ai-sdk/openai-compatible",
-        api: "https://sub2api.invalid/v1",
+        api: fixedSite ? `${apiBase(fixedSite)}` : "https://sub2api.invalid/v1",
         models: {},
       }
     },
 
-    auth: {
-      provider: ID,
+      auth: {
+        provider: providerId,
+        single: true,
       methods: [
         {
           type: "api",
           keyless: true,
           label: "Sub2API 站点账号",
-          prompts: PROMPTS,
+          prompts: promptsForSite(PROMPTS),
           async ask(inputs) {
             const answers = isObject(inputs) ? inputs : {}
-            if (!nonEmpty(answers.site)) return PROMPT_BY_KEY.site
+            if (!fixedSite && !nonEmpty(answers.site)) return PROMPT_BY_KEY.site
             if (!nonEmpty(answers.email) || !String(answers.email).includes("@")) return PROMPT_BY_KEY.email
             if (!nonEmpty(answers.password)) return PROMPT_BY_KEY.password
             if (answers.operation !== undefined && operationChoice(answers.operation) !== "read") return PROMPT_BY_KEY.operation
@@ -618,11 +769,11 @@ export default async function Sub2APIPlugin(input) {
           },
           async authorize(inputs, { signal } = {}) {
             try {
-              const site = normalizeSite(inputs?.site)
+              const site = resolveSite(inputs?.site)
               if (operationChoice(inputs?.operation) !== "read") return { type: "failed", error: "Only read-only API key synchronization is supported." }
               const protocol = protocolChoice(inputs?.protocol)
               const auth = await login(site, inputs?.email, inputs?.password, { signal })
-              return await authorizeUse(site, auth, protocol, { signal })
+              return await authorizeForSite(site, auth, protocol, { signal }, fixedSite, registry)
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
             }
@@ -632,10 +783,10 @@ export default async function Sub2APIPlugin(input) {
           type: "api",
           keyless: true,
           label: "Sub2API 访问令牌（AT）",
-          prompts: AT_PROMPTS,
+          prompts: promptsForSite(AT_PROMPTS),
           async ask(inputs) {
             const answers = isObject(inputs) ? inputs : {}
-            if (!nonEmpty(answers.site)) return AT_PROMPT_BY_KEY.site
+            if (!fixedSite && !nonEmpty(answers.site)) return AT_PROMPT_BY_KEY.site
             if (!nonEmpty(answers.accessToken)) return AT_PROMPT_BY_KEY.accessToken
             if (answers.refreshToken === undefined) return AT_PROMPT_BY_KEY.refreshToken
             if (!PROTOCOLS.has(answers.protocol)) return AT_PROMPT_BY_KEY.protocol
@@ -646,7 +797,7 @@ export default async function Sub2APIPlugin(input) {
           },
           async authorize(inputs, { signal } = {}) {
             try {
-              const site = normalizeSite(inputs?.site)
+              const site = resolveSite(inputs?.site)
               const accessToken = String(inputs?.accessToken ?? "").trim()
               if (!accessToken) throw new ApiError("invalid_input", "Access token is required.", { reason: "invalid_input" })
               const refreshToken = String(inputs?.refreshToken ?? "").trim()
@@ -661,7 +812,7 @@ export default async function Sub2APIPlugin(input) {
               const email = nonEmpty(user.email) ? user.email : (nonEmpty(user.username) ? user.username : site)
               auth.metadata.email = email
               if (nonEmpty(user.username)) auth.metadata.username = user.username
-              return await authorizeUse(site, auth, protocolChoice(inputs?.protocol), { signal })
+              return await authorizeForSite(site, auth, protocolChoice(inputs?.protocol), { signal }, fixedSite, registry)
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
             }
@@ -691,7 +842,7 @@ export default async function Sub2APIPlugin(input) {
         return usageOnce(auth, {
           signal,
           save: async (updated) => {
-            try { await input?.client?.auth?.set?.({ path: { id: ID }, body: updated }) } catch {}
+            try { await input?.client?.auth?.set?.({ path: { id: providerId }, body: updated }) } catch {}
           },
         })
       },
@@ -701,14 +852,14 @@ export default async function Sub2APIPlugin(input) {
         return checkinOnce(auth, {
           signal,
           save: async (updated) => {
-            try { await input?.client?.auth?.set?.({ path: { id: ID }, body: updated }) } catch {}
+            try { await input?.client?.auth?.set?.({ path: { id: providerId }, body: updated }) } catch {}
           },
         })
       },
     },
 
     provider: {
-      id: ID,
+      id: providerId,
       async models(provider, { auth, signal } = {}) {
         if (!auth) return {}
         const site = siteOf(auth), protocol = protocolChoice(meta(auth, "protocol"))
@@ -716,7 +867,7 @@ export default async function Sub2APIPlugin(input) {
         let keys = savedApiKeys(auth), effectiveAuth = auth
         if (hasPanelAuth(auth)) {
           const save = async (updated) => {
-            try { await input?.client?.auth?.set?.({ path: { id: ID }, body: updated }) } catch {}
+            try { await input?.client?.auth?.set?.({ path: { id: providerId }, body: updated }) } catch {}
           }
           const synced = await syncPanelKeys(auth, { signal, save, flights: syncFlights })
           keys = synced.keys
@@ -743,8 +894,23 @@ export default async function Sub2APIPlugin(input) {
   }
 }
 
+function providerForNewSite(site, registry) {
+  return derivedProviderId(site, new Set([ID, "sub2api-add", ...(registry ?? []).map((entry) => entry.providerId)]))
+}
+
+async function authorizeForSite(site, auth, protocol, opts, fixedSite, registry) {
+  const result = await authorizeUse(site, auth, protocol, opts)
+  if (!fixedSite) result.provider = providerForNewSite(site, registry)
+  return result
+}
+
+export default async function Sub2APIPlugin(input, options) {
+  return server(input, options, 0)
+}
+
 export const _internal = {
   protocolChoice, operationChoice, protocolNpm, protocolForAuth, protocolFromUrl,
   modelRequest, runModelRequest, selectRouteForRequest, parseNamespacedApiId,
   savedApiKeys, catalogFromSources, safeMessage, MODEL_DEFAULTS,
+  siteRegistry, siteAtSlot, server,
 }

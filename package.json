@@ -3,9 +3,13 @@
   "version": "0.2.0",
   "description": "Sub2API account-level provider for Magpie: access-token sign-in, wallet balance, all API keys and group-aware model routing",
   "type": "module",
-  "main": "./index.mjs",
-  "exports": "./index.mjs",
+  "main": "./site-plugins.mjs",
+  "exports": {
+    ".": "./site-plugins.mjs",
+    "./server": "./site-plugins.mjs"
+  },
   "files": [
+    "site-plugins.mjs",
     "index.mjs",
     "internal.mjs",
     "models.mjs",
