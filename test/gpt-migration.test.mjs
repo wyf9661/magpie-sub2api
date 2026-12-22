@@ -118,6 +118,41 @@ test('usage can read a site balance endpoint and a separate account usage-stat e
 })
 
 
+test('NBAPI claimed check-in format maps claimed true to success and claimed false to already-done', async () => {
+  const auth = {
+    type: 'api', key: 'nbapi-key',
+    metadata: {
+      site: 'https://nbapi.example.test', accessToken: 'nbapi-token',
+      checkinStatusPath: '/api/v1/user/daily-checkin',
+      checkinClaimPath: '/api/v1/user/daily-checkin/claim',
+      checkinFormat: 'custom',
+    },
+  }
+  const calls = []
+  await withFetch(async (url, init) => {
+    const target = new URL(String(url))
+    const method = init.method ?? 'GET'
+    calls.push(`${method} ${target.pathname}`)
+    if (method === 'GET') return json({ checked_in: false, claimed: true, reward: 8, min_reward: 5, max_reward: 20, next_reset_at: '2026-12-23T00:00:00+08:00' })
+    return json({ checked_in: true, claimed: true, reward: 8, min_reward: 5, max_reward: 20 })
+  }, async () => {
+    const claimed = await checkinOnce(auth)
+    assert.equal(claimed.outcome, 'claimed')
+    assert.equal(claimed.credit, 8)
+    assert.deepEqual(calls, ['GET /api/v1/user/daily-checkin', 'POST /api/v1/user/daily-checkin/claim'])
+  })
+
+  const doneCalls = []
+  await withFetch(async (url, init) => {
+    doneCalls.push(`${init.method ?? 'GET'} ${new URL(String(url)).pathname}`)
+    return json({ checked_in: true, claimed: false, reward: 8, min_reward: 5, max_reward: 20 })
+  }, async () => {
+    const done = await checkinOnce(auth)
+    assert.equal(done.outcome, 'done')
+    assert.deepEqual(doneCalls, ['GET /api/v1/user/daily-checkin'])
+  })
+})
+
 test('custom check-in format supports claim and perks response families', async () => {
   const cases = [
     {

@@ -663,6 +663,14 @@ function configuredCheckinStatus(data, format) {
       ...(data.can_checkin === false ? { canCheckin: false } : {}) };
   }
   if (format === 'custom') {
+    if (typeof data.claimed === 'boolean') {
+      const reward = creditValue(data.reward ?? data.amount ?? data.min_reward);
+      return { enabled: data.enabled !== false, checked_in_today: data.claimed === false, reward_amount: reward,
+        reward_min: creditValue(data.min_reward) ?? 0, reward_max: creditValue(data.max_reward) ?? reward ?? 0,
+        current_streak: Number(data.streak) || 0, doneFirst: true,
+        canCheckin: data.claimed !== false,
+        ...(typeof data.next_reset_at === 'string' ? { next_reset_at: data.next_reset_at } : {}) };
+    }
     if (typeof data.checked_in !== 'boolean') return null;
     const reward = creditValue(data.amount ?? data.reward);
     return { enabled: data.enabled !== false, checked_in_today: data.checked_in, reward_amount: reward,
@@ -752,9 +760,10 @@ function configuredCheckinClaim(data, format) {
     return reward !== undefined ? { reward } : null;
   }
   if (format === 'custom') {
-    if (data.already_checked_in === true || data.checked_in === false) return null;
+    if (data.claimed === false || data.already_checked_in === true || data.checked_in === false) return null;
     const reward = creditValue(data.amount ?? data.reward);
-    return reward !== undefined ? { reward } : null;
+    if (data.claimed === true && reward !== undefined) return { reward };
+    return reward !== undefined && data.checked_in === true ? { reward } : null;
   }
   if (format === 'claim') {
     const reward = creditValue(data.amount ?? data.claimed_amount);
