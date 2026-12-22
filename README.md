@@ -54,7 +54,8 @@ magpie plugin add github:wyf9661/magpie-sub2api-at
 magpie plugin add ./plugins-local/sub2api-account
 ```
 
-provider id 仍是 `sub2api`，模型名 `sub2api/<model>`。
+provider id 首站仍是 `sub2api`，其他站点使用 `sub2api-site-*`；模型名分别是
+`sub2api/<model>` 或 `<site-provider-id>/<model>`。
 
 ## 与上游的关系
 
