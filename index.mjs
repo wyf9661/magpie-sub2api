@@ -376,6 +376,41 @@ async function requestModelId(input, init) {
   } catch { return undefined }
 }
 
+function normalizeResponsesRequest(input) {
+  const request = input instanceof Request ? input : new Request(input)
+  if (!request.headers.get('content-type')?.includes('application/json')) return request
+  return request.clone().text().then((text) => {
+    let body
+    try { body = JSON.parse(text) } catch { return request }
+    if (!isObject(body) || !('input' in body) || !Array.isArray(body.input) || body.input.length === 0) return request
+    if ('previous_response_id' in body) delete body.previous_response_id
+    body.store = false
+    if (typeof body.model === 'string' && body.model.startsWith('claude-')) {
+      const identity = "You are Claude Code, Anthropic's official CLI for Claude."
+      if (!JSON.stringify(body.instructions ?? '').includes(identity)) {
+        body.instructions = [identity, body.instructions].filter(Boolean).join('\\n\\n')
+      }
+    }
+    if (Array.isArray(body.input)) {
+      const kept = []
+      const system = []
+      for (const item of body.input) {
+        if (item && typeof item === 'object' && (item.role === 'system' || item.role === 'developer')) {
+          const value = typeof item.content === 'string' ? item.content : Array.isArray(item.content)
+            ? item.content.map((part) => typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '').filter(Boolean).join('\n')
+            : ''
+          if (value) system.push(value)
+        } else kept.push(item)
+      }
+      if (system.length) {
+        body.input = kept
+        body.instructions = [body.instructions, ...system].filter(Boolean).join('\n\n')
+      }
+    }
+    return new Request(request, { body: JSON.stringify(body) })
+  })
+}
+
 async function rewriteModelBody(request, apiId, rawId) {
   if (!apiId || !rawId || apiId === rawId) return request
   let text
@@ -389,7 +424,7 @@ async function rewriteModelBody(request, apiId, rawId) {
   return new Request(request, { body: JSON.stringify(parsed), headers })
 }
 
-function modelRequest(input, init = {}, site, key) {
+function modelRequest(input, init = {}, site, key, auth) {
   const raw = input instanceof Request ? input.url : String(input)
   if (raw.includes("#") || raw.includes("\\") || /%2e/i.test(raw) || /(?:^|[\\/])\.\.?(?:[\\/]|$)/.test(raw)) {
     return { error: errorBody(400, "sub2api_model_url_invalid", "模型请求地址无效") }
@@ -413,6 +448,15 @@ function modelRequest(input, init = {}, site, key) {
     const headers = new Headers(request.headers)
     for (const name of ["cookie", "x-api-key", "x-goog-api-key", "api-key", "proxy-authorization"]) headers.delete(name)
     headers.set("authorization", `Bearer ${key}`)
+    const userAgent = meta(auth, "userAgent")
+    if (nonEmpty(userAgent)) headers.set("user-agent", userAgent)
+    const extraHeaders = meta(auth, "requestHeaders")
+    if (isObject(extraHeaders)) {
+      for (const [name, value] of Object.entries(extraHeaders)) {
+        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || /^(authorization|cookie|host|content-length|proxy-authorization|x-api-key)$/i.test(name)) continue
+        if (typeof value === "string" && !/[\r\n\u0000]/.test(value)) headers.set(name, value)
+      }
+    }
     request = new Request(request, { headers, redirect: "error" })
   } catch {
     return { error: errorBody(400, "sub2api_model_request_invalid", "模型请求构造失败") }
@@ -425,11 +469,12 @@ async function runModelRequest({ input, init, site, auth }) {
   const npm = protocolFromUrl(input)
   const selected = selectRouteForRequest(auth, apiId, npm)
   if (selected.error) return selected.error
-  const built = modelRequest(input, init, site, selected.key.key)
+  const built = modelRequest(input, init, site, selected.key.key, auth)
   if (built.error) return built.error
   let request = built.request
   try {
     request = await rewriteModelBody(request, selected.apiId, selected.raw)
+    request = await normalizeResponsesRequest(request)
   } catch {
     return errorBody(400, "sub2api_model_request_invalid", "模型请求构造失败")
   }
@@ -455,6 +500,7 @@ async function discoverModelSources(site, keys, protocol, opts = {}) {
       try {
         const items = await request(site, "/v1/models", {
           token: key.key, format: "openai", signal, timeoutMs: 8_000,
+          headers: opts.headers,
         })
         sources.push({
           items,
@@ -550,6 +596,7 @@ function siteOf(auth) {
 function endpointMetadata(site, inputs) {
   const fields = [
     ["usagePath", "usageUrl"],
+    ["usageStatsPath", "usageStatsUrl"],
     ["checkinStatusPath", "checkinStatusUrl"],
     ["checkinClaimPath", "checkinClaimUrl"],
   ]
@@ -773,7 +820,7 @@ async function server(input, options = {}, slot = 0) {
               if (operationChoice(inputs?.operation) !== "read") return { type: "failed", error: "Only read-only API key synchronization is supported." }
               const protocol = protocolChoice(inputs?.protocol)
               const auth = await login(site, inputs?.email, inputs?.password, { signal })
-              return await authorizeForSite(site, auth, protocol, { signal }, fixedSite, registry)
+              return await authorizeForSite(site, auth, protocol, { signal }, fixedSite, providerId)
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
             }
@@ -804,7 +851,16 @@ async function server(input, options = {}, slot = 0) {
               let auth = {
                 type: "api",
                 key: "",
-                metadata: { site, accessToken, ...(refreshToken ? { refreshToken } : {}), ...endpointMetadata(site, inputs) },
+                metadata: {
+          site, accessToken, ...(refreshToken ? { refreshToken } : {}), ...endpointMetadata(site, inputs),
+          ...(inputs?.legacyGptMigration === true ? { legacyGptMigration: true } : {}),
+          ...(typeof inputs?.userAgent === 'string' ? { userAgent: inputs.userAgent } : {}),
+          ...(isObject(inputs?.requestHeaders) ? { requestHeaders: inputs.requestHeaders } : {}),
+          ...(typeof inputs?.checkinFormat === 'string' ? { checkinFormat: inputs.checkinFormat } : {}),
+          ...(isObject(inputs?.checkinStatusQuery) ? { checkinStatusQuery: inputs.checkinStatusQuery } : {}),
+          ...(typeof inputs?.usageUnit === 'string' ? { usageUnit: inputs.usageUnit } : {}),
+          ...(typeof inputs?.usageStatsPath === 'string' ? { usageStatsPath: normalizeEndpointPath(site, inputs.usageStatsPath) } : {}),
+        },
               }
               const me = await authenticatedRequest(auth, "/api/v1/auth/me", { signal })
               auth = me.auth
@@ -812,7 +868,7 @@ async function server(input, options = {}, slot = 0) {
               const email = nonEmpty(user.email) ? user.email : (nonEmpty(user.username) ? user.username : site)
               auth.metadata.email = email
               if (nonEmpty(user.username)) auth.metadata.username = user.username
-              return await authorizeForSite(site, auth, protocolChoice(inputs?.protocol), { signal }, fixedSite, registry)
+              return await authorizeForSite(site, auth, protocolChoice(inputs?.protocol), { signal }, fixedSite, providerId)
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
             }
@@ -880,7 +936,10 @@ async function server(input, options = {}, slot = 0) {
           throw new Error("Sub2API 模型 Key 缺失，请重新登录")
         }
         try {
-          const sources = await discoverModelSources(site, keys, protocol, { signal })
+          const metadata = isObject(auth?.metadata) ? auth.metadata : {}
+          const headers = { ...(isObject(metadata.requestHeaders) ? metadata.requestHeaders : {}) }
+          if (nonEmpty(metadata.userAgent)) headers['user-agent'] = metadata.userAgent
+          const sources = await discoverModelSources(site, keys, protocol, { signal, headers })
           if (!sources.length) throw new Error("no model source")
           const catalog = catalogFromSources(sources, { apiUrl: apiBase(site) })
           if (!catalog.models) throw new Error("no models")
@@ -894,13 +953,12 @@ async function server(input, options = {}, slot = 0) {
   }
 }
 
-function providerForNewSite(site, registry) {
-  return derivedProviderId(site, new Set([ID, "sub2api-add", ...(registry ?? []).map((entry) => entry.providerId)]))
-}
-
-async function authorizeForSite(site, auth, protocol, opts, fixedSite, registry) {
+async function authorizeForSite(site, auth, protocol, opts, fixedSite, currentProviderId) {
   const result = await authorizeUse(site, auth, protocol, opts)
-  if (!fixedSite) result.provider = providerForNewSite(site, registry)
+  // The host has already loaded the bounded slot hooks. Save a newly added
+  // site under the currently loaded add-site hook; after the next host reload,
+  // siteRegistry gives it a stable site-specific provider ID.
+  if (!fixedSite) result.provider = currentProviderId
   return result
 }
 
@@ -912,5 +970,5 @@ export const _internal = {
   protocolChoice, operationChoice, protocolNpm, protocolForAuth, protocolFromUrl,
   modelRequest, runModelRequest, selectRouteForRequest, parseNamespacedApiId,
   savedApiKeys, catalogFromSources, safeMessage, MODEL_DEFAULTS,
-  siteRegistry, siteAtSlot, server,
+  normalizeResponsesRequest, siteRegistry, siteAtSlot, server,
 }

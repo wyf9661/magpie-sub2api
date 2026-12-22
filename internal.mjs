@@ -96,8 +96,9 @@ function querySuffix(query) {
   if (!isObject(query)) throw new ApiError('invalid_query', 'The request query is invalid.', { reason: 'invalid_query' });
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
-    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || typeof value !== 'number' ||
-        !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    const numeric = typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
+    const textual = typeof value === 'string' && value.length <= 80 && /^[A-Za-z0-9._:-]+$/.test(value);
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || (!numeric && !textual)) {
       throw new ApiError('invalid_query', 'The request query is invalid.', { reason: 'invalid_query' });
     }
     params.set(key, String(value));
@@ -214,6 +215,11 @@ export async function request(site, path, opts = {}) {
     headers.authorization = `Bearer ${opts.token}`;
   }
   let body;
+  const extraHeaders = isObject(opts.headers) ? opts.headers : {};
+  for (const [name, value] of Object.entries(extraHeaders)) {
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || /^(authorization|cookie|host|content-length|proxy-authorization|x-api-key)$/i.test(name)) continue;
+    if (typeof value === 'string' && !/[\r\n\u0000]/.test(value)) headers[name.toLowerCase()] = value;
+  }
   if (opts.body !== undefined) {
     headers['content-type'] = 'application/json';
     try { body = JSON.stringify(opts.body); } catch { throw new ApiError('invalid_input', 'The request body is invalid.', { reason: 'invalid_input' }); }
@@ -248,7 +254,7 @@ export async function request(site, path, opts = {}) {
     const serverCode = Number.isInteger(parsed.code) ? parsed.code : undefined;
     if (opts.format === 'openai') {
       if (Object.hasOwn(parsed, 'code') && parsed.code !== 0) throw new ApiError('api_error', 'The server rejected the request.', { status, serverCode, reason: serverReason(parsed) || 'rejected' });
-      if (parsed.object !== 'list' || !Array.isArray(parsed.data)) {
+      if (!Array.isArray(parsed.data)) {
         throw new ApiError('invalid_response', 'The server returned an invalid model list.', { status, reason: 'malformed' });
       }
       return parsed.data;
@@ -379,7 +385,10 @@ export async function ensureSession(auth, opts = {}) {
 }
 function requestAuth(auth, path, opts) {
   const creds = credentials(auth);
-  return request(creds.site, path, { token: creds.accessToken, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, rootRelative: opts.rootRelative });
+  const metadata = isObject(auth?.metadata) ? auth.metadata : {};
+  const headers = { ...(isObject(metadata.requestHeaders) ? metadata.requestHeaders : {}) };
+  if (nonEmpty(metadata.userAgent)) headers['user-agent'] = metadata.userAgent;
+  return request(creds.site, path, { token: creds.accessToken, headers, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, rootRelative: opts.rootRelative });
 }
 export async function authenticatedRequest(auth, path, opts = {}) {
   safePath(path);
@@ -539,7 +548,19 @@ export async function readModelKey(auth, opts = {}) {
 }
 
 export function savedApiKeys(auth, limit = MAX_SAVED_KEYS) {
-  const source = authField(auth, 'apiKeys');
+  const metadata = isObject(auth?.metadata) ? auth.metadata : {};
+  const legacyGroups = isObject(metadata.groupKeys) ? metadata.groupKeys : {};
+  const source = authField(auth, 'apiKeys') ?? (Object.keys(legacyGroups).length
+    ? Object.entries(legacyGroups).map(([groupId, key], index) => ({
+      id: /^\d+$/.test(String(groupId)) ? Number(groupId) : index + 1,
+      key,
+      usable: true,
+      unlimited: true,
+      remaining: 0,
+      groupId: /^\d+$/.test(String(groupId)) ? Number(groupId) : groupId,
+      platform: metadata.apiPlatform ?? 'openai',
+    }))
+    : undefined);
   const activeKey = typeof auth?.key === 'string' ? auth.key.trim() : '';
   const validActiveKey = activeKey && !/\s|[*<>]/.test(activeKey) && !/\.{3,}|…/.test(activeKey);
   const activeId = safeKeyId(authField(auth, 'apiKeyId'));
@@ -577,6 +598,7 @@ export function savedApiKeys(auth, limit = MAX_SAVED_KEYS) {
       ...(nonEmpty(activePlatform) ? { platform: safeLabel(activePlatform, 40) } : {}),
     });
   }
+  for (const record of records) if (record.key === activeKey) record.active = true;
   const seen = new Set(), unique = [];
   for (const record of records) {
     const idKey = String(record.id), keyKey = record.key;
@@ -612,6 +634,57 @@ function checkinStatus(data) {
   if (typeof min !== 'number' || !Number.isFinite(min) || min < 0) return null;
   if (typeof max !== 'number' || !Number.isFinite(max) || max < min) return null;
   return { ...data, doneFirst: false };
+}
+function configuredCheckinStatus(data, format) {
+  if (!isObject(data)) return null;
+  if (format === 'panel') {
+    const status = isObject(data.status) ? data.status : data;
+    if (typeof status.claimed_today !== 'boolean') return null;
+    return {
+      enabled: status.enabled !== false,
+      checked_in_today: status.claimed_today,
+      reward_amount: creditValue(status.amount),
+      reward_min: 0, reward_max: Math.max(0, Number(status.amount) || 0),
+      ...(Number.isFinite(Number(status.total_count)) ? { current_streak: Number(status.total_count) } : {}),
+      doneFirst: true,
+    };
+  }
+  if (format === 'redeem') {
+    if (typeof data.checked_in !== 'boolean') return null;
+    const reward = creditValue(data.reward);
+    return { enabled: data.enabled !== false, checked_in_today: data.checked_in, reward_amount: reward,
+      reward_min: 0, reward_max: reward ?? 0, current_streak: Number(data.consecutive_days) || 0, doneFirst: true };
+  }
+  if (format === 'signin') {
+    if (typeof data.checked_in_today !== 'boolean') return null;
+    const reward = creditValue(data.today_reward ?? data.reward_amount);
+    return { enabled: data.enabled !== false, checked_in_today: data.checked_in_today, reward_amount: reward,
+      reward_min: 0, reward_max: reward ?? 0, current_streak: Number(data.current_streak) || 0, doneFirst: true,
+      ...(data.can_checkin === false ? { canCheckin: false } : {}) };
+  }
+  if (format === 'custom') {
+    if (typeof data.checked_in !== 'boolean') return null;
+    const reward = creditValue(data.amount ?? data.reward);
+    return { enabled: data.enabled !== false, checked_in_today: data.checked_in, reward_amount: reward,
+      reward_min: 0, reward_max: reward ?? 0, current_streak: Number(data.streak) || 0, doneFirst: true,
+      ...(data.can_checkin === false ? { canCheckin: false } : {}),
+      ...(typeof data.next_reset_at === 'string' ? { next_reset_at: data.next_reset_at } : {}) };
+  }
+  if (format === 'claim') {
+    if (typeof data.claimed_today !== 'boolean') return null;
+    const reward = creditValue(data.claimed_amount ?? data.available);
+    return { enabled: data.enabled !== false, checked_in_today: data.claimed_today, reward_amount: reward,
+      reward_min: 0, reward_max: reward ?? 0, current_streak: 0, doneFirst: true,
+      ...(Number(data.available) < 0.01 ? { canCheckin: false } : {}) };
+  }
+  if (format === 'perks') {
+    const status = isObject(data.checkin) ? data.checkin : data;
+    if (typeof status.done !== 'boolean' || data.user?.banned === true) return null;
+    const reward = creditValue(status.amount);
+    return { enabled: true, checked_in_today: status.done, reward_amount: reward,
+      reward_min: 0, reward_max: reward ?? 0, current_streak: Number(status.streak) || 0, doneFirst: true };
+  }
+  return null;
 }
 function siteCheckinStatus(data) {
   if (!isObject(data) || typeof data.checked_in !== 'boolean') return null;
@@ -659,6 +732,40 @@ function siteClaimData(data) {
   if (typeof reward !== 'number' || !Number.isFinite(reward) || reward < 0) return null;
   return { reward };
 }
+function configuredCheckinClaim(data, format) {
+  if (!isObject(data)) return null;
+  if (format === 'panel') {
+    const status = isObject(data.status) ? data.status : data;
+    const reward = creditValue(data.amount ?? status.amount);
+    return data.already_checked_in === true || status.claimed_today === true
+      ? null
+      : reward !== undefined ? { reward } : null;
+  }
+  if (format === 'redeem') {
+    if (data.checked_in !== true) return null;
+    const reward = creditValue(data.reward);
+    return reward !== undefined ? { reward } : null;
+  }
+  if (format === 'signin') {
+    if (data.already_checked_in === true) return null;
+    const reward = creditValue(data.reward_amount ?? data.today_reward);
+    return reward !== undefined ? { reward } : null;
+  }
+  if (format === 'custom') {
+    if (data.already_checked_in === true || data.checked_in === false) return null;
+    const reward = creditValue(data.amount ?? data.reward);
+    return reward !== undefined ? { reward } : null;
+  }
+  if (format === 'claim') {
+    const reward = creditValue(data.amount ?? data.claimed_amount);
+    return reward !== undefined ? { reward } : null;
+  }
+  if (format === 'perks') {
+    const reward = creditValue(data.amount ?? data.checkin?.amount);
+    return reward !== undefined ? { reward } : null;
+  }
+  return null;
+}
 const PRO_CHECKIN = { path: CHECKIN_STATUS_PATH, rootRelative: false, parseStatus: checkinStatus, parseClaim: claimData };
 const SITE_CHECKIN = { path: CHECKIN_PATH, rootRelative: false, parseStatus: siteCheckinStatus, parseClaim: siteClaimData };
 const statusUnsupported = (error) => error instanceof ApiError && (error.status === 404 || error.status === 405);
@@ -666,8 +773,8 @@ async function readCheckinStatus(auth, opts, sources) {
   let current;
   try { current = await ensureSession(auth, opts); } catch (error) { return { failure: checkinFailure(error, 'status') }; }
   try {
-    const result = await authenticatedRequest(current, sources.pro.path, { ...opts, rootRelative: sources.pro.rootRelative });
-    const status = checkinStatus(result.data);
+    const result = await authenticatedRequest(current, sources.pro.path, { ...opts, query: sources.pro.query, rootRelative: sources.pro.rootRelative });
+    const status = sources.pro.parseStatus(result.data);
     return status
       ? { source: sources.pro, status, auth: result.auth }
       : { failure: { outcome: 'failed', message: 'Check-in status was malformed.' } };
@@ -675,8 +782,8 @@ async function readCheckinStatus(auth, opts, sources) {
     if (!statusUnsupported(error)) return { failure: checkinFailure(error, 'status') };
   }
   try {
-    const result = await authenticatedRequest(current, sources.site.path, { ...opts, rootRelative: sources.site.rootRelative });
-    const status = siteCheckinStatus(result.data);
+    const result = await authenticatedRequest(current, sources.site.path, { ...opts, query: sources.site.query, rootRelative: sources.site.rootRelative });
+    const status = sources.site.parseStatus(result.data);
     return status
       ? { source: sources.site, status, auth: result.auth }
       : { failure: { outcome: 'failed', message: 'Check-in status was malformed.' } };
@@ -686,7 +793,7 @@ async function readCheckinStatus(auth, opts, sources) {
 }
 async function rereadCheckin(auth, opts, source) {
   let data;
-  try { data = (await authenticatedRequest(auth, source.path, { ...opts, rootRelative: source.rootRelative })).data; } catch { return null; }
+  try { data = (await authenticatedRequest(auth, source.path, { ...opts, query: source.query, rootRelative: source.rootRelative })).data; } catch { return null; }
   const status = source.parseStatus(data);
   if (!status || status.checked_in_today !== true) return null;
   return withCredit({ outcome: 'done', message: 'Check-in completed; the server shows today as already signed in.' }, creditValue(status.reward_amount));
@@ -694,15 +801,33 @@ async function rereadCheckin(auth, opts, source) {
 const doneFromStatus = (status) => withCredit({ outcome: 'done', message: 'Already checked in today.' }, creditValue(status.reward_amount));
 export async function checkinOnce(auth, opts = {}) {
   const site = credentials(auth).site;
+  const format = meta(auth, 'checkinFormat');
+  if (format === 'none') return { outcome: 'inactive', message: 'This site has no daily check-in activity.' };
   let sources;
   try {
-    const status = configuredEndpoint(auth, site, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
-    const claim = configuredEndpoint(auth, site, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
-    sources = {
-      pro: { ...PRO_CHECKIN, path: status.path, rootRelative: status.rootRelative },
-      site: { ...SITE_CHECKIN, path: claim.path, rootRelative: claim.rootRelative },
-      claim,
-    };
+    if (['panel', 'redeem', 'signin', 'custom', 'claim', 'perks'].includes(format)) {
+      const statusPath = configuredEndpoint(auth, site, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
+      const claimPath = configuredEndpoint(auth, site, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
+      let query = meta(auth, 'checkinStatusQuery');
+      if (format === 'redeem' && (!isObject(query) || !Object.hasOwn(query, 'month'))) {
+        const shifted = new Date(Date.now() + 8 * 60 * 60 * 1000);
+        query = { ...(isObject(query) ? query : {}), month: shifted.toISOString().slice(0, 7), page: 1, page_size: 1 };
+      }
+      const parseStatus = (data) => configuredCheckinStatus(data, format);
+      const source = {
+        path: statusPath.path, rootRelative: statusPath.rootRelative, query,
+        parseStatus, parseClaim: (data) => configuredCheckinClaim(data, format),
+      };
+      sources = { pro: source, site: source, claim: claimPath };
+    } else {
+      const status = configuredEndpoint(auth, site, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
+      const claim = configuredEndpoint(auth, site, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
+      sources = {
+        pro: { ...PRO_CHECKIN, path: status.path, rootRelative: status.rootRelative },
+        site: { ...SITE_CHECKIN, path: claim.path, rootRelative: claim.rootRelative },
+        claim,
+      };
+    }
   } catch (error) { return checkinFailure(error, 'status'); }
   const signal = withBudget(opts.signal, CHECKIN_BUDGET), scoped = { ...opts, signal };
   const read = await readCheckinStatus(auth, scoped, sources);
@@ -744,7 +869,28 @@ export async function usageOnce(auth, opts = {}) {
   if (typeof balance !== 'number' || !Number.isFinite(balance)) return { error: 'Wallet balance is unavailable.', windows: [] };
   const user = [data.username, data.email, authField(auth, 'loginEmail'), authField(auth, 'email')].find(nonEmpty);
   if (!user) return { error: 'The account identity is unavailable.', windows: [] };
-  return { user, balance: `$${balance.toFixed(2)}`, windows: [] };
+  const windows = [];
+  const statsValue = authField(auth, 'usageStatsPath') ?? authField(auth, 'usageStatsUrl');
+  if (nonEmpty(statsValue)) {
+    try {
+      const statsEndpoint = configuredEndpoint(auth, site, 'usageStatsPath', 'usageStatsUrl', statsValue);
+      const stats = (await authenticatedRequest(auth, statsEndpoint.path, { ...scoped, rootRelative: statsEndpoint.rootRelative })).data;
+      if (isObject(stats)) {
+        const total = Number(stats.total_actual_cost ?? stats.total_cost);
+        const today = Number(stats.today_actual_cost ?? stats.today_cost);
+        const requests = Number(stats.today_requests ?? stats.requests);
+        const tokens = Number(stats.today_tokens ?? stats.tokens);
+        const unit = nonEmpty(authField(auth, 'usageUnit')) ? authField(auth, 'usageUnit') : 'USD';
+        if (Number.isFinite(total)) windows.push({ name: '累计消费', display: `${total.toFixed(2)} ${unit}` });
+        if (Number.isFinite(today)) windows.push({ name: '今日消费', display: `${today.toFixed(2)} ${unit}${Number.isFinite(requests) ? ` · ${requests} 次` : ''}${Number.isFinite(tokens) ? ` · ${tokens} tokens` : ''}` });
+      }
+    } catch {}
+  }
+  const dedicated = Number(data.dedicated_balance);
+  if (Number.isFinite(dedicated)) windows.push({ name: '专属额度', display: `${dedicated.toFixed(2)} ${authField(auth, 'usageUnit') || 'USD'}` });
+  const defaultUnit = nonEmpty(authField(auth, 'usageUnit')) ? authField(auth, 'usageUnit') : 'USD';
+  const legacyFormat = !nonEmpty(authField(auth, 'usageUnit')) && !nonEmpty(authField(auth, 'usageStatsPath'));
+  return { user, balance: legacyFormat ? `$${balance.toFixed(2)}` : `${balance.toFixed(2)} ${defaultUnit}`, windows };
 }
 export function accountInfo(auth, name) {
   const creds = credentials(auth);

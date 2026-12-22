@@ -18,7 +18,8 @@
 - **多 Key（只读）**：仅通过 `GET /api/v1/keys` 分页读取账号下已有 Key；每个 Key 的模型分别读取后合并；
   跨分组同名模型带 `@sub2api:g<组>` 后缀，避免路由到错误的分组。代码中没有创建、删除或修改 Key 的调用路径。
 - **模型**：`/v1/models`；按模型名和分组选择协议（Anthropic Messages / OpenAI Responses /
-  Chat Completions / Gemini）。
+  Chat Completions / Gemini）。迁移 GPT 站点时默认固定为 OpenAI Responses。
+- **请求兼容**：Responses 请求会删除 `previous_response_id`、设置 `store:false`，并把 system/developer 输入提升为 `instructions`；Claude 模型补充所需的 CLI 身份。账号 metadata 可保存 `userAgent` 和安全的 `requestHeaders`，模型列表与推理请求都会使用。
 - **旧账号**：只有 API key + `baseURL` 的账号仍可用于推理（site 回退 `baseURL`）。
 - **每日签到**：默认使用 `GET /api/v1/redeem/checkin/status` 读取状态，`POST /api/v1/redeem/checkin` 领取；
   站点可配置同源状态/领取路径。状态未知、需要验证或上游响应歧义时 fail closed。
@@ -42,9 +43,23 @@ magpie plugin login sub2api 2   # 访问令牌 AT + refresh token（本项目新
 - `usagePath` / `usageUrl`：余额查询路径，默认 `/api/v1/auth/me`。
 - `checkinStatusPath` / `checkinStatusUrl`：签到状态路径，默认 `/api/v1/redeem/checkin/status`。
 - `checkinClaimPath` / `checkinClaimUrl`：签到领取路径，默认 `/api/v1/redeem/checkin`。
+- `usageStatsPath` / `usageStatsUrl`：可选的累计/今日用量统计路径；读取 `total_actual_cost`、`today_actual_cost`、`today_requests`、`today_tokens`。
+- `checkinFormat`：迁移站点可设为 `panel`、`redeem`、`signin`、`custom`、`claim` 或 `perks`，分别解析对应站点的状态/领取响应；`none` 表示站点没有签到。
 
 所有自定义值都必须解析为与站点同源、根相对的路径；拒绝跨域 URL、userinfo、query、fragment、
 点段、反斜杠、控制字符、空字节和双斜杠等不安全形式。校验在本地完成，失败时不发请求、不回显凭据。
+
+## 从 GPT 插件迁移
+
+仓库提供迁移脚本。默认只读 dry-run，只有显式加 `--apply` 才会修改 Magpie 的
+`plugin-auth.json`、`providers.json` 和 `settings.json`：
+
+```sh
+node scripts/migrate-gpt-auth.mjs --config-dir /data/magpie/config
+node scripts/migrate-gpt-auth.mjs --config-dir /data/magpie/config --apply
+```
+
+脚本会把 GPT 的分组 Key、AT/RT、Responses 协议、User-Agent、余额统计路径和签到格式转换到独立的 `sub2api-*` provider，并同步活动路由组。它只复制已有 Key，不创建、删除或修改上游 Key；应用前应先确认 dry-run 的站点和 Key 数量。
 
 ## 安装
 

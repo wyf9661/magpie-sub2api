@@ -13,6 +13,7 @@
     "index.mjs",
     "internal.mjs",
     "models.mjs",
+    "scripts/migrate-gpt-auth.mjs",
     "README.md",
     "ATTRIBUTION.md",
     "LICENSE"
