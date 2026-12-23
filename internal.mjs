@@ -259,6 +259,7 @@ export async function request(site, path, opts = {}) {
       }
       return parsed.data;
     }
+    if (parsed.code === undefined && opts.allowBare === true) return parsed;
     if (parsed.code !== 0) throw new ApiError('api_error', 'The server rejected the request.', { status, serverCode, reason: serverReason(parsed) || 'rejected' });
     return parsed.data;
   } finally { cleanup(); }
@@ -388,7 +389,7 @@ function requestAuth(auth, path, opts) {
   const metadata = isObject(auth?.metadata) ? auth.metadata : {};
   const headers = { ...(isObject(metadata.requestHeaders) ? metadata.requestHeaders : {}) };
   if (nonEmpty(metadata.userAgent)) headers['user-agent'] = metadata.userAgent;
-  return request(creds.site, path, { token: creds.accessToken, headers, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, rootRelative: opts.rootRelative });
+  return request(creds.site, path, { token: creds.accessToken, headers, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, allowBare: opts.allowBare, rootRelative: opts.rootRelative });
 }
 export async function authenticatedRequest(auth, path, opts = {}) {
   safePath(path);
@@ -838,7 +839,7 @@ export async function checkinOnce(auth, opts = {}) {
       };
     }
   } catch (error) { return checkinFailure(error, 'status'); }
-  const signal = withBudget(opts.signal, CHECKIN_BUDGET), scoped = { ...opts, signal };
+  const signal = withBudget(opts.signal, CHECKIN_BUDGET), scoped = { ...opts, signal, allowBare: true };
   const read = await readCheckinStatus(auth, scoped, sources);
   if (read.failure) return read.failure;
   const { source, status } = read, current = read.auth;
