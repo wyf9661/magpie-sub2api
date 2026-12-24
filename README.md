@@ -34,7 +34,7 @@ magpie plugin login sub2api 1   # 邮箱 + 密码（上游方式，仅同步现�
 magpie plugin login sub2api 2   # 访问令牌 AT + refresh token（本项目新增）
 ```
 
-方法 2 的提示：站点根地址 → `accessToken` → `refreshToken`（可选）→ 协议 →
+方法 2 的提示：站点根地址 → 站点显示名称（可留空）→ `accessToken` → `refreshToken`（可选）→ 协议 →
 余额查询路径（可留空）→ 签到状态路径（可留空）→ 签到领取路径（可留空）。
 令牌可在站点登录后从浏览器 Local Storage 复制；`accessToken` 过期时插件用
 `refreshToken` 续期（刷新会轮换 refresh token，插件会写回）。

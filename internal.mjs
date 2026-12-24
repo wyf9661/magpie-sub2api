@@ -859,26 +859,51 @@ export async function checkinOnce(auth, opts = {}) {
   if (claimed) return { outcome: 'claimed', credit: claimed.reward, message: 'Check-in claimed.' };
   return await rereadCheckin(response.auth, scoped, source) || { outcome: 'failed', message: 'Check-in was not confirmed by the server.' };
 }
-function usageError(error) {
+function usageError(error, plan = 'Sub2API') {
   const err = error instanceof ApiError ? error : null;
-  if (!err) return { error: 'The account request failed.', windows: [] };
-  if (err.code === 'captcha_required') return { error: 'Sign-in requires a captcha; update the account session.', windows: [] };
-  if (err.code === 'two_factor_required') return { error: 'Sign-in requires two-factor authentication; update the account session.', windows: [], signIn: 'expired' };
-  if (err.code === 'session_expired' || err.code === 'credentials' || err.status === 401) return { error: 'Sign-in is required.', windows: [], signIn: 'expired' };
-  return { error: err.message, windows: [] };
+  if (!err) return { plan, error: 'The account request failed.', windows: [] };
+  if (err.code === 'captcha_required') return { plan, error: 'Sign-in requires a captcha; update the account session.', windows: [] };
+  if (err.code === 'two_factor_required') return { plan, error: 'Sign-in requires two-factor authentication; update the account session.', windows: [], signIn: 'expired' };
+  if (err.code === 'session_expired' || err.code === 'credentials' || err.status === 401) return { plan, error: 'Sign-in is required.', windows: [], signIn: 'expired' };
+  return { plan, error: err.message, windows: [] };
+}
+function usagePlan(auth, site) {
+  const keys = savedApiKeys(auth);
+  const activeId = authField(auth, 'apiKeyId');
+  const selected = keys.find((key) => String(key.id) === String(activeId)) || keys.find((key) => key.active) || keys[0];
+  if (nonEmpty(selected?.groupName)) return selected.groupName;
+  const siteName = authField(auth, 'siteName');
+  if (nonEmpty(siteName)) return siteName;
+  try { return new URL(site).host; } catch { return 'Sub2API'; }
+}
+function modelWindow(provider) {
+  if (!provider || !isObject(provider.models)) return null;
+  const allIds = Object.keys(provider.models);
+  const ids = allIds.filter((id) => {
+    if (!id.includes('@sub2api:')) return true;
+    const canonical = id.split('@sub2api:', 1)[0];
+    return !allIds.includes(canonical);
+  });
+  if (!ids.length) return { name: '模型', display: '当前无可路由模型' };
+  const sample = ids.slice(0, 3).map((id) => {
+    const name = provider.models[id]?.name;
+    return typeof name === 'string' ? name.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) : id;
+  }).join('、').slice(0, 100);
+  return { name: '模型', display: ids.length + ' 个 · ' + sample + (ids.length > 3 ? '…' : '') };
 }
 export async function usageOnce(auth, opts = {}) {
   const site = credentials(auth).site;
+  const plan = usagePlan(auth, site);
   let target;
-  try { target = configuredEndpoint(auth, site, 'usagePath', 'usageUrl', ME_PATH); } catch (error) { return usageError(error); }
+  try { target = configuredEndpoint(auth, site, 'usagePath', 'usageUrl', ME_PATH); } catch (error) { return usageError(error, plan); }
   const signal = withBudget(opts.signal, USAGE_BUDGET), scoped = { ...opts, signal, rootRelative: target.rootRelative };
   let data;
-  try { data = (await authenticatedRequest(auth, target.path, scoped)).data; } catch (error) { return usageError(error); }
-  if (!isObject(data)) return { error: 'The account response was invalid.', windows: [] };
+  try { data = (await authenticatedRequest(auth, target.path, scoped)).data; } catch (error) { return usageError(error, plan); }
+  if (!isObject(data)) return { plan, error: 'The account response was invalid.', windows: [] };
   const balance = data.balance;
-  if (typeof balance !== 'number' || !Number.isFinite(balance)) return { error: 'Wallet balance is unavailable.', windows: [] };
+  if (typeof balance !== 'number' || !Number.isFinite(balance)) return { plan, error: 'Wallet balance is unavailable.', windows: [] };
   const user = [data.username, data.email, authField(auth, 'loginEmail'), authField(auth, 'email')].find(nonEmpty);
-  if (!user) return { error: 'The account identity is unavailable.', windows: [] };
+  if (!user) return { plan, error: 'The account identity is unavailable.', windows: [] };
   const windows = [];
   const statsValue = authField(auth, 'usageStatsPath') ?? authField(auth, 'usageStatsUrl');
   if (nonEmpty(statsValue)) {
@@ -891,20 +916,22 @@ export async function usageOnce(auth, opts = {}) {
         const requests = Number(stats.today_requests ?? stats.requests);
         const tokens = Number(stats.today_tokens ?? stats.tokens);
         const unit = nonEmpty(authField(auth, 'usageUnit')) ? authField(auth, 'usageUnit') : 'USD';
-        if (Number.isFinite(total)) windows.push({ name: '累计消费', display: `${total.toFixed(2)} ${unit}` });
+        if (Number.isFinite(total)) windows.push({ name: '累计用量', display: `${total.toFixed(2)} ${unit}` });
         if (Number.isFinite(today)) windows.push({ name: '今日消费', display: `${today.toFixed(2)} ${unit}${Number.isFinite(requests) ? ` · ${requests} 次` : ''}${Number.isFinite(tokens) ? ` · ${tokens} tokens` : ''}` });
       }
     } catch {}
   }
   const dedicated = Number(data.dedicated_balance);
   if (Number.isFinite(dedicated)) windows.push({ name: '专属额度', display: `${dedicated.toFixed(2)} ${authField(auth, 'usageUnit') || 'USD'}` });
+  const model = modelWindow(opts.provider);
+  if (model) windows.push(model);
   const defaultUnit = nonEmpty(authField(auth, 'usageUnit')) ? authField(auth, 'usageUnit') : 'USD';
   const legacyFormat = !nonEmpty(authField(auth, 'usageUnit')) && !nonEmpty(authField(auth, 'usageStatsPath'));
-  return { user, balance: legacyFormat ? `$${balance.toFixed(2)}` : `${balance.toFixed(2)} ${defaultUnit}`, windows };
+  return { plan, user, balance: legacyFormat ? `$${balance.toFixed(2)}` : `${balance.toFixed(2)} ${defaultUnit}`, windows };
 }
 export function accountInfo(auth, name) {
   const creds = credentials(auth);
-  const result = { id: ID, name: nonEmpty(name) ? name : (creds.username || creds.email || creds.site || 'Sub2API') };
+  const result = { id: ID, name: nonEmpty(name) ? name : (authField(auth, 'siteName') || creds.username || creds.email || creds.site || 'Sub2API') };
   if (creds.site) result.site = creds.site;
   if (creds.email) result.email = creds.email;
   if (creds.username) result.username = creds.username;

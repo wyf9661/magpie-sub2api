@@ -112,6 +112,10 @@ function buildCatalog(sources, options = {}) {
 
   const upstreamIds = [...groups.keys()].sort()
   const used = new Set()
+  const legacyIds = new Set(
+    Array.isArray(options.legacyIds) ? options.legacyIds
+      : options.legacyIds instanceof Set ? [...options.legacyIds] : []
+  )
   const models = Object.create(null)
   const routes = Object.create(null)
 
@@ -178,6 +182,21 @@ function buildCatalog(sources, options = {}) {
         output: Math.min(...items.map((entryItem) => positive(entryItem.output) ? entryItem.output : MODEL_DEFAULTS.limit.output)),
       }
       addModel(upstreamId, upstreamId, upstreamId, item, entries[0].npm, keyIds, item.name)
+      const legacyPrefix = `${upstreamId}${MARKER}`
+      for (const legacyId of legacyIds) {
+        if (typeof legacyId !== "string" || !legacyId.startsWith(legacyPrefix)) continue
+        const token = legacyId.slice(legacyPrefix.length)
+        if (!/^(?:g[A-Za-z0-9._-]+:k[A-Za-z0-9._-]+|k[A-Za-z0-9._-]+)$/.test(token)) continue
+        const matchingEntry = entries.find((entry) => {
+          const tokens = entry.token.startsWith("g")
+            ? entry.keyIds.map((keyId) => `${entry.token}:k${encodeId(keyId)}`)
+            : [entry.token, ...entry.keyIds.map((keyId) => `k${encodeId(keyId)}`)]
+          return tokens.includes(token)
+        })
+        if (!matchingEntry) continue
+        const displayName = `${matchingEntry.item.name} · ${groupLabel(matchingEntry)}`
+        addModel(legacyId, legacyId, upstreamId, matchingEntry.item, matchingEntry.npm, keyIds, displayName)
+      }
       continue
     }
     for (const entry of entries) {

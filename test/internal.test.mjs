@@ -881,7 +881,7 @@ test('check-in expired session reports signIn expired without POST', async () =>
 test('usageOnce reads wallet balance dollars, preserves zero and rejects unknown values', async () => {
   let q = queue(envelope({ id: 1, email: EMAIL, username: 'synthetic-user', role: 'user', balance: 0 }));
   let result = await usageOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
-  assert.deepEqual(result, { user: 'synthetic-user', balance: '$0.00', windows: [] });
+  assert.deepEqual(result, { plan: 'api.example.test', user: 'synthetic-user', balance: '$0.00', windows: [] });
   assert.equal(q.calls.length, 1);
   assert.equal(q.calls[0].url, `${SITE}/api/v1/auth/me`);
 
@@ -892,7 +892,7 @@ test('usageOnce reads wallet balance dollars, preserves zero and rejects unknown
   for (const balance of [undefined, '0', null, NaN]) {
     q = queue(envelope({ id: 1, email: EMAIL, balance }));
     result = await usageOnce(nestedAuth(), { fetchImpl: q.fetchImpl });
-    assert.deepEqual(result, { error: 'Wallet balance is unavailable.', windows: [] });
+    assert.deepEqual(result, { plan: 'api.example.test', error: 'Wallet balance is unavailable.', windows: [] });
   }
 });
 
@@ -900,7 +900,7 @@ test('usageOnce reports expired sign-in without inventing balance or windows', a
   const auth = nestedAuth({ refreshToken: undefined, password: undefined });
   const q = queue(rejection(401, { code: 1, message: 'expired' }));
   const result = await usageOnce(auth, { fetchImpl: q.fetchImpl });
-  assert.deepEqual(result, { error: 'Sign-in is required.', windows: [], signIn: 'expired' });
+  assert.deepEqual(result, { plan: 'api.example.test', error: 'Sign-in is required.', windows: [], signIn: 'expired' });
   assert.equal(q.calls.length, 1);
 });
 
@@ -928,7 +928,7 @@ test('configured endpoints accept same-origin root-relative paths and reject uns
 
   const invalidBalance = queue();
   const rejected = await usageOnce(nestedAuth({ usagePath: 'https://evil.example.test/wallet' }), { fetchImpl: invalidBalance.fetchImpl });
-  assert.deepEqual(rejected, { error: 'The request path is invalid.', windows: [] });
+  assert.deepEqual(rejected, { plan: 'api.example.test', error: 'The request path is invalid.', windows: [] });
   assert.equal(invalidBalance.calls.length, 0);
 });
 
@@ -1074,11 +1074,40 @@ test('usage user prefers raw /me email or loginEmail over the qualified host ema
   const auth = nestedAuth({ email: qualified, loginEmail: EMAIL });
   let q = queue(envelope({ id: 1, email: EMAIL, balance: 0 }));
   let result = await usageOnce(auth, { fetchImpl: q.fetchImpl });
-  assert.deepEqual(result, { user: EMAIL, balance: '$0.00', windows: [] });
+  assert.deepEqual(result, { plan: 'api.example.test', user: EMAIL, balance: '$0.00', windows: [] });
 
   q = queue(envelope({ id: 1, balance: 0 }));
   result = await usageOnce(auth, { fetchImpl: q.fetchImpl });
-  assert.deepEqual(result, { user: EMAIL, balance: '$0.00', windows: [] });
+  assert.deepEqual(result, { plan: 'api.example.test', user: EMAIL, balance: '$0.00', windows: [] });
+});
+
+test('usageOnce includes the selected key plan and a model window when provider models are known', async () => {
+  const auth = nestedAuth({
+    apiKeyId: 11,
+    apiKeys: [
+      { id: 11, key: 'sk-stable-key', active: true, usable: true, unlimited: true, remaining: 0, groupName: 'Stable' },
+      { id: 22, key: 'sk-free-key', usable: true, unlimited: true, remaining: 0, groupName: 'Free' }
+    ]
+  });
+  const q = queue(envelope({ id: 1, email: EMAIL, balance: 1 }));
+  const result = await usageOnce(auth, { fetchImpl: q.fetchImpl, provider: { models: { 'model-a': {}, 'model-b': {} } } });
+  assert.equal(result.plan, 'Stable');
+  assert.deepEqual(result.windows.find((item) => item.name === '模型'), { name: '模型', display: '2 个 · model-a、model-b' });
+});
+
+test('usageOnce excludes compatibility aliases from the model count and label', async () => {
+  const auth = nestedAuth();
+  const q = queue(envelope({ id: 1, email: EMAIL, balance: 1 }));
+  const result = await usageOnce(auth, {
+    fetchImpl: q.fetchImpl,
+    provider: { models: {
+      'shared-model': { name: 'Shared Model' },
+      'shared-model@sub2api:g1:k11': { name: 'Shared Model · 分组 One' },
+    } }
+  });
+  const model = result.windows.find((item) => item.name === '模型');
+  assert.deepEqual(model, { name: '模型', display: '1 个 · Shared Model' });
+  assert.ok(!model.display.includes('@sub2api:'));
 });
 
 test('readModelKey selects deterministically and rejects unsafe or unusable keys', async () => {

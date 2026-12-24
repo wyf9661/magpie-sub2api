@@ -109,7 +109,7 @@ test('usage can read a site balance endpoint and a separate account usage-stat e
     const result = await usageOnce(auth)
     assert.equal(result.balance, '87.50 USD')
     assert.equal(result.user, 'person@example.test')
-    assert.equal(result.windows.find(item => item.name === '累计消费')?.display, '12.00 USD')
+    assert.equal(result.windows.find(item => item.name === '累计用量')?.display, '12.00 USD')
     assert.equal(result.windows.find(item => item.name === '今日消费')?.display, '1.25 USD · 3 次 · 640 tokens')
     assert.equal(result.windows.find(item => item.name === '专属额度')?.display, '4.00 USD')
     assert.deepEqual(calls.map(call => call[0]), ['/api/v1/user/profile', '/api/v1/usage/dashboard/stats'])

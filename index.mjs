@@ -8,6 +8,16 @@ import {
 import { MODEL_DEFAULTS, catalogFromSources } from "./models.mjs"
 
 const LABEL = "Sub2API"
+const SUB2API_ICON = 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20rx%3D%225%22%20fill%3D%22%232563eb%22%2F%3E%3Cpath%20d%3D%22M6%207h12v3H9v2h7v3H9v2h9v3H6V7z%22%20fill%3D%22white%22%2F%3E%3C%2Fsvg%3E'
+const SITE_NAME_PROMPT = {
+  type: "text", key: "siteName", message: "站点显示名称（可留空，沿用当前名称或使用站点地址）",
+  validate: (value) => {
+    const text = String(value ?? "").trim()
+    if (text.length > 120) return "站点名称不能超过 120 个字符"
+    if (/[\u0000-\u001f\u007f]/.test(text)) return "站点名称不能包含控制字符"
+    return undefined
+  },
+}
 const MARKER = "@sub2api:"
 const OPERATION_OPTIONS = [{ label: "读取现有 Key（只读）", value: "read" }]
 const PROTOCOL_OPTIONS = [
@@ -511,6 +521,12 @@ function retryableResponse(response) {
   return RETRYABLE_STATUSES.has(response.status) || response.status >= 500
 }
 
+function bufferedRetryableResponse(response, text) {
+  const headers = new Headers(response.headers)
+  for (const name of ['content-encoding', 'content-length', 'content-md5', 'transfer-encoding']) headers.delete(name)
+  return new Response(text, { status: response.status, statusText: response.statusText, headers })
+}
+
 function keyedRequest(template, key) {
   const headers = new Headers(template.headers)
   headers.set("authorization", `Bearer ${key.key}`)
@@ -546,8 +562,10 @@ async function runModelRequest({ input, init, site, auth }) {
     }
     if (i + 1 < candidates.length && retryableResponse(response)) {
       let text = null
-      try { text = await response.text() } catch {}
-      lastResponse = text === null ? null : new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers })
+      try { text = await response.text() } catch {
+        try { await response.body?.cancel?.() } catch {}
+      }
+      if (text !== null) lastResponse = bufferedRetryableResponse(response, text)
       continue
     }
     return response
@@ -634,6 +652,7 @@ const PROMPTS = [
       try { normalizeSite(value); return undefined } catch { return "请输入有效的 HTTPS 站点根地址（本机回环测试可使用 HTTP）" }
     },
   },
+  SITE_NAME_PROMPT,
   {
     type: "text", key: "email", message: "Sub2API 登录邮箱",
     validate: (value) => String(value ?? "").includes("@") ? undefined : "请输入登录邮箱",
@@ -685,6 +704,7 @@ const AT_PROMPTS = [
       try { normalizeSite(value); return undefined } catch { return "请输入有效的 HTTPS 站点根地址（本机回环测试可使用 HTTP）" }
     },
   },
+  SITE_NAME_PROMPT,
   {
     type: "text", key: "accessToken", message: "Sub2API 访问令牌（AT / JWT，站点登录后 Local Storage 的 access_token）",
     validate: (value) => String(value ?? "").trim() ? undefined : "请输入访问令牌",
@@ -706,10 +726,11 @@ const AT_PROMPT_BY_KEY = Object.fromEntries(AT_PROMPTS.map((prompt) => [prompt.k
 const PROVIDER_RE = /^[a-z][a-z0-9-]{0,63}$/
 const MAX_SITE_SLOTS = 100
 
-function siteLabel(site) {
+function siteLabel(site, siteName) {
   try {
     const url = new URL(normalizeSite(site))
-    return `${LABEL} · ${url.host}${url.pathname === "/" ? "" : url.pathname}`
+    const name = typeof siteName === "string" && siteName.trim() ? siteName.trim() : LABEL
+    return `${name} · ${url.host}${url.pathname === "/" ? "" : url.pathname}`
   } catch {
     return LABEL
   }
@@ -727,7 +748,7 @@ function siteSlug(site) {
 }
 
 function derivedProviderId(site, used = new Set(), preferred) {
-  if (typeof preferred === "string" && PROVIDER_RE.test(preferred) && preferred.startsWith(`${ID}-`)) return preferred
+  if (typeof preferred === "string" && PROVIDER_RE.test(preferred) && preferred.startsWith(`${ID}-`) && !used.has(preferred)) return preferred
   const base = `${ID}-${siteSlug(site)}`
   let candidate = base.slice(0, 64)
   if (!used.has(candidate) && candidate !== ID) return candidate
@@ -749,6 +770,20 @@ async function readPluginAuth(directory) {
   } catch { return {} }
 }
 
+async function providerKeptModelIds(directory, providerId) {
+  if (!directory || !providerId) return []
+  try {
+    const parsed = JSON.parse(await readFile(join(directory, "providers.json"), "utf8"))
+    const providers = Array.isArray(parsed?.providers) ? parsed.providers
+      : isObject(parsed?.providers) ? Object.values(parsed.providers) : []
+    const record = providers.find((item) => item && item.id === providerId)
+    if (!record) return []
+    return [...new Set([...(Array.isArray(record.models) ? record.models : []),
+      ...(Array.isArray(record.delisted) ? record.delisted : [])])]
+      .filter((id) => typeof id === "string" && id)
+  } catch { return [] }
+}
+
 function isSub2ApiAuthKey(key, record) {
   const providerId = meta(record, "providerId")
   const keyProvider = String(key).split("#", 1)[0]
@@ -762,7 +797,7 @@ function preferredProviderId(group) {
     ...group.records.map(({ key }) => String(key).split("#", 1)[0]),
   ]
   return candidates.find((value) => typeof value === "string" && PROVIDER_RE.test(value) &&
-    (value === ID || value.startsWith(`${ID}-`)))
+    value !== `${ID}-add` && (value === ID || value.startsWith(`${ID}-`)))
 }
 
 function nextSiteProviderId(used) {
@@ -792,8 +827,10 @@ async function siteRegistry(directory) {
   const entries = []
   for (const group of ordered) {
     let providerId = preferredProviderId(group)
-    if (!providerId || used.has(providerId)) {
-      providerId = group.records.some((item) => item.key === ID) && !used.has(ID) ? ID : nextSiteProviderId(used)
+    if (!providerId || providerId === `${ID}-add` || used.has(providerId)) {
+      const preferred = providerId === `${ID}-add` ? undefined : providerId
+      if (group.records.some((item) => item.key === ID) && !used.has(ID)) providerId = ID
+      else providerId = derivedProviderId(group.site, used, preferred)
     }
     if (!providerId) break
     used.add(providerId)
@@ -831,6 +868,10 @@ async function migrateLegacySiteAuth(input, entry) {
   }
 }
 
+function entrySiteName(entry) {
+  return entry?.records?.map(({ record }) => meta(record, "siteName")).find(nonEmpty) || ""
+}
+
 function resolveSiteForSlot(value, fixedSite, providerId, registry) {
   const site = fixedSite || normalizeSite(value)
   if (fixedSite && value !== undefined && value !== null && value !== "" && normalizeSite(value) !== fixedSite) {
@@ -850,22 +891,29 @@ async function server(input, options = {}, slot = 0) {
   const syncFlights = new Map()
   const providerId = entry.providerId
   const fixedSite = entry.site
+  const fixedSiteName = entrySiteName(entry)
+  let runtimeProvider = null
   const registry = entry.all ?? registryEntries.filter((item) => !item.isAddSite)
   const promptsForSite = (prompts) => fixedSite ? prompts.filter((prompt) => prompt.key !== "site") : prompts
   const resolveSite = (value) => resolveSiteForSlot(value, fixedSite, providerId, registry)
+  const setRuntimeProviderName = (site, siteName) => {
+    if (runtimeProvider && site) runtimeProvider.name = siteLabel(site, siteName)
+  }
   return {
     config(config) {
       config.provider ??= {}
       config.provider[providerId] ??= {
-        name: fixedSite ? siteLabel(fixedSite) : LABEL,
+        name: fixedSite ? siteLabel(fixedSite, fixedSiteName) : LABEL,
         npm: "@ai-sdk/openai-compatible",
         api: fixedSite ? `${apiBase(fixedSite)}` : "https://sub2api.invalid/v1",
         models: {},
       }
+      runtimeProvider = config.provider[providerId]
     },
 
       auth: {
         provider: providerId,
+        icon: SUB2API_ICON,
         single: true,
       methods: [
         {
@@ -876,6 +924,7 @@ async function server(input, options = {}, slot = 0) {
           async ask(inputs) {
             const answers = isObject(inputs) ? inputs : {}
             if (!fixedSite && !nonEmpty(answers.site)) return PROMPT_BY_KEY.site
+            if (answers.siteName === undefined) return SITE_NAME_PROMPT
             if (!nonEmpty(answers.email) || !String(answers.email).includes("@")) return PROMPT_BY_KEY.email
             if (!nonEmpty(answers.password)) return PROMPT_BY_KEY.password
             if (answers.operation !== undefined && operationChoice(answers.operation) !== "read") return PROMPT_BY_KEY.operation
@@ -886,9 +935,17 @@ async function server(input, options = {}, slot = 0) {
           async authorize(inputs, { signal } = {}) {
             try {
               const site = resolveSite(inputs?.site)
+              const siteName = String(inputs?.siteName ?? "").trim()
+              if (siteName.length > 120 || /[\u0000-\u001f\u007f]/.test(siteName)) {
+                throw new ApiError("invalid_input", "站点名称无效。", { reason: "invalid_input" })
+              }
               if (operationChoice(inputs?.operation) !== "read") return { type: "failed", error: "Only read-only API key synchronization is supported." }
               const protocol = protocolChoice(inputs?.protocol)
               const auth = await login(site, inputs?.email, inputs?.password, { signal })
+              const chosenName = siteName || fixedSiteName
+              if (chosenName) auth.metadata.siteName = chosenName
+              else delete auth.metadata.siteName
+              setRuntimeProviderName(site, chosenName)
               return await authorizeForSite(site, auth, protocol, { signal }, fixedSite, providerId)
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
@@ -903,6 +960,7 @@ async function server(input, options = {}, slot = 0) {
           async ask(inputs) {
             const answers = isObject(inputs) ? inputs : {}
             if (!fixedSite && !nonEmpty(answers.site)) return AT_PROMPT_BY_KEY.site
+            if (answers.siteName === undefined) return SITE_NAME_PROMPT
             if (!nonEmpty(answers.accessToken)) return AT_PROMPT_BY_KEY.accessToken
             if (answers.refreshToken === undefined) return AT_PROMPT_BY_KEY.refreshToken
             if (!PROTOCOLS.has(answers.protocol)) return AT_PROMPT_BY_KEY.protocol
@@ -937,6 +995,14 @@ async function server(input, options = {}, slot = 0) {
               const email = nonEmpty(user.email) ? user.email : (nonEmpty(user.username) ? user.username : site)
               auth.metadata.email = email
               if (nonEmpty(user.username)) auth.metadata.username = user.username
+              const siteName = String(inputs?.siteName ?? "").trim()
+              if (siteName.length > 120 || /[\u0000-\u001f\u007f]/.test(siteName)) {
+                throw new ApiError("invalid_input", "站点名称无效。", { reason: "invalid_input" })
+              }
+              const chosenName = siteName || fixedSiteName
+              if (chosenName) auth.metadata.siteName = chosenName
+              else delete auth.metadata.siteName
+              setRuntimeProviderName(site, chosenName)
               return await authorizeForSite(site, auth, protocolChoice(inputs?.protocol), { signal }, fixedSite, providerId)
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
@@ -962,10 +1028,10 @@ async function server(input, options = {}, slot = 0) {
         }
       },
 
-      async usage(getAuth, _provider, { signal } = {}) {
+      async usage(getAuth, provider, { signal } = {}) {
         const auth = await getAuth()
         return usageOnce(auth, {
-          signal,
+          signal, provider,
           save: async (updated) => {
             try { await input?.client?.auth?.set?.({ path: { id: providerId }, body: updated }) } catch {}
           },
@@ -1010,7 +1076,10 @@ async function server(input, options = {}, slot = 0) {
           if (nonEmpty(metadata.userAgent)) headers['user-agent'] = metadata.userAgent
           const sources = await discoverModelSources(site, keys, protocol, { signal, headers })
           if (!sources.length) throw new Error("no model source")
-          const catalog = catalogFromSources(sources, { apiUrl: apiBase(site), groupPreference: preferredGroupsOf(effectiveAuth) })
+          const legacyIds = await providerKeptModelIds(directory, providerId)
+          const catalog = catalogFromSources(sources, {
+            apiUrl: apiBase(site), groupPreference: preferredGroupsOf(effectiveAuth), legacyIds,
+          })
           if (!catalog.models) throw new Error("no models")
           rememberRoutes(effectiveAuth, catalog.routes)
           return catalog.models

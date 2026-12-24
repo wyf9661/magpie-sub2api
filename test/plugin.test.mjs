@@ -82,6 +82,27 @@ async function hooks(input = {}) {
   return { value, saves };
 }
 
+test('merged same-protocol models expose legacy namespaced ids only for recorded picks', () => {
+  const sources = [
+    { groupId: 1, groupName: 'One', npm: '@ai-sdk/openai', keyId: 99, items: [{ id: 'shared-model', name: 'Shared' }] },
+    { groupId: 2, groupName: 'Two', npm: '@ai-sdk/openai', keyId: 22, items: [{ id: 'shared-model', name: 'Shared' }] },
+  ];
+  const plain = pluginInternals.catalogFromSources(sources, { apiUrl: 'https://api.example.test/v1' });
+  assert.deepEqual(Object.keys(plain.models), ['shared-model']);
+  const aliasId = 'shared-model@sub2api:g1:k99';
+  const kept = pluginInternals.catalogFromSources(sources, { apiUrl: 'https://api.example.test/v1', legacyIds: [aliasId] });
+  assert.deepEqual(Object.keys(kept.models).sort(), ['shared-model', aliasId]);
+  assert.equal(kept.models[aliasId].api.id, aliasId);
+  assert.deepEqual(kept.routes[aliasId], { id: 'shared-model', npm: '@ai-sdk/openai', keys: ['99', '22'] });
+  assert.deepEqual(kept.routes['shared-model'], { id: 'shared-model', npm: '@ai-sdk/openai', keys: ['99', '22'] });
+
+  const vanishedGroup = pluginInternals.catalogFromSources([
+    { groupId: 2, groupName: 'Two', npm: '@ai-sdk/openai', keyId: 22, items: [{ id: 'shared-model', name: 'Shared' }] },
+  ], { apiUrl: 'https://api.example.test/v1', legacyIds: [aliasId] });
+  assert.equal(vanishedGroup.models[aliasId], undefined);
+  assert.equal(vanishedGroup.routes[aliasId], undefined);
+});
+
 test('index exports only the default factory and a non-callable _internal helper object', () => {
   assert.equal(typeof pluginModule.default, 'function');
   assert.equal(typeof pluginInternals, 'object');
@@ -114,9 +135,9 @@ test('auth method is read-only and has no auth.models hook', async () => {
   const method = value.auth.methods[0];
   assert.equal(method.type, 'api');
   assert.equal(method.keyless, true);
-  assert.deepEqual(method.prompts.map((prompt) => prompt.key), ['site', 'email', 'password', 'operation', 'protocol']);
-  assert.deepEqual(method.prompts[3].options.map((option) => option.value), ['read']);
-  const select = method.prompts[4];
+  assert.deepEqual(method.prompts.map((prompt) => prompt.key), ['site', 'siteName', 'email', 'password', 'operation', 'protocol']);
+  assert.deepEqual(method.prompts[4].options.map((option) => option.value), ['read']);
+  const select = method.prompts[5];
   assert.equal(select.type, 'select');
   assert.deepEqual(select.options.map((option) => option.value), ['auto', 'responses', 'messages', 'chat']);
   assert.equal(typeof method.ask, 'function');
@@ -124,14 +145,26 @@ test('auth method is read-only and has no auth.models hook', async () => {
   assert.equal(typeof value.provider.models, 'function');
 });
 
+test('auth method asks for the site display name and preserves it through provider config', async () => {
+  const { value } = await hooks();
+  const method = value.auth.methods[0];
+  const first = await method.ask({ site: SITE, email: EMAIL, password: PASSWORD, operation: 'read', protocol: 'auto' });
+  assert.equal(first.key, 'siteName');
+  assert.equal((await method.ask({ site: SITE, siteName: '  ', email: EMAIL, password: PASSWORD, operation: 'read', protocol: 'auto' })), null);
+  const prompt = method.prompts.find((item) => item.key === 'siteName');
+  const rejected = prompt.validate('x'.repeat(121));
+  assert.match(rejected, /120/);
+});
+
 test('authorize logs in then auto-selects an owned key and returns the model key without saving', async () => {
   const { value, saves } = await hooks();
   const q = mockFetch(envelope(authData()), keysEnvelope([keyItem()]));
   try {
     const result = await value.auth.methods[0].authorize({
-      site: SITE, email: EMAIL, password: PASSWORD, protocol: 'auto'
+      site: SITE, siteName: 'My Site', email: EMAIL, password: PASSWORD, protocol: 'auto'
     }, {});
     assert.equal(result.type, 'success');
+    assert.equal(result.metadata.siteName, 'My Site');
     assert.equal(result.key, MODEL_KEY);
     assert.equal(result.metadata.accessToken, ACCESS);
     assert.equal(result.metadata.refreshToken, REFRESH);
@@ -451,9 +484,9 @@ test('loader rejects a namespaced model whose group protocol does not match the 
 test('auth method exposes no key-management interaction and production paths only read keys', async () => {
   const { value } = await hooks();
   const method = value.auth.methods[0];
-  assert.deepEqual(method.prompts.map((prompt) => prompt.key), ['site', 'email', 'password', 'operation', 'protocol']);
-  assert.deepEqual(method.prompts[3].options.map((option) => option.value), ['read']);
-  assert.equal(await method.ask({ site: SITE, email: EMAIL, password: PASSWORD, operation: 'read', protocol: 'auto' }), null);
+  assert.deepEqual(method.prompts.map((prompt) => prompt.key), ['site', 'siteName', 'email', 'password', 'operation', 'protocol']);
+  assert.deepEqual(method.prompts[4].options.map((option) => option.value), ['read']);
+  assert.equal(await method.ask({ site: SITE, siteName: '', email: EMAIL, password: PASSWORD, operation: 'read', protocol: 'auto' }), null);
 
   const q = mockFetch(
     envelope(authData()), keysEnvelope([keyItem()]),
@@ -489,7 +522,7 @@ test('auth method exposes no key-management interaction and production paths onl
 test('AT login saves validated custom endpoints and rotated access/refresh tokens', async () => {
   const { value } = await hooks();
   const method = value.auth.methods[1];
-  const askBase = { site: SITE, accessToken: ACCESS, refreshToken: REFRESH, protocol: 'auto' };
+  const askBase = { site: SITE, siteName: '', accessToken: ACCESS, refreshToken: REFRESH, protocol: 'auto' };
   assert.equal((await method.ask(askBase)).key, 'usagePath');
   assert.equal((await method.ask({ ...askBase, usagePath: '' })).key, 'checkinStatusPath');
   assert.equal((await method.ask({ ...askBase, usagePath: '', checkinStatusPath: '' })).key, 'checkinClaimPath');
@@ -505,10 +538,11 @@ test('AT login saves validated custom endpoints and rotated access/refresh token
   );
   try {
     const result = await method.authorize({
-      ...askBase, usagePath: `${SITE}/wallet/custom`,
+      ...askBase, siteName: 'Token Site', usagePath: `${SITE}/wallet/custom`,
       checkinStatusPath: '/v2/checkin/status', checkinClaimPath: '/v2/checkin/claim'
     }, {});
     assert.equal(result.type, 'success');
+    assert.equal(result.metadata.siteName, 'Token Site');
     assert.equal(result.metadata.accessToken, rotatedAccess);
     assert.equal(result.metadata.refreshToken, rotatedRefresh);
     assert.equal(result.metadata.usagePath, '/wallet/custom');
@@ -821,14 +855,45 @@ test('a retained retryable failure keeps a readable body when later keys fail on
     }
   };
   const loader = await value.auth.loader(async () => auth);
-  const q = mockFetch(new Response('rate limited', { status: 429 }), new TypeError('network down'));
+  const q = mockFetch(new Response('rate limited', {
+    status: 429,
+    headers: { 'content-type': 'text/plain', 'content-encoding': 'gzip', 'content-length': '12' }
+  }), new TypeError('network down'));
   try {
     const result = await loader.fetch(new Request(`${SITE}/v1/responses`, {
       method: 'POST', body: JSON.stringify({ model: 'any-model', input: 'x' })
     }));
     assert.equal(result.status, 429);
     assert.equal(await result.text(), 'rate limited');
+    assert.equal(result.headers.has('content-encoding'), false);
+    assert.equal(result.headers.has('content-length'), false);
     assert.equal(q.calls.length, 2);
+  } finally { q.restore(); }
+});
+
+test('failover keeps an earlier readable retryable response when a later body cannot be read', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, protocol: 'auto', preferredGroups: [1, 2, 3],
+      apiKeys: [
+        { id: 11, key: MODEL_KEY, platform: 'openai', groupId: 1, unlimited: true, remaining: 0, active: true },
+        { id: 22, key: MODEL_KEY_TWO, platform: 'openai', groupId: 2, unlimited: true, remaining: 0 },
+        { id: 33, key: 'synthetic-key-three', platform: 'openai', groupId: 3, unlimited: true, remaining: 0 }
+      ]
+    }
+  };
+  const loader = await value.auth.loader(async () => auth);
+  const unreadable = { status: 503, statusText: 'Service Unavailable', headers: new Headers(), text: async () => { throw new Error('body unavailable'); } };
+  const q = mockFetch(new Response('rate limited', { status: 429 }), unreadable, new TypeError('network down'));
+  try {
+    const result = await loader.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', body: JSON.stringify({ model: 'any-model', input: 'x' })
+    }));
+    assert.equal(result.status, 429);
+    assert.equal(await result.text(), 'rate limited');
+    assert.equal(q.calls.length, 3);
   } finally { q.restore(); }
 });
 
