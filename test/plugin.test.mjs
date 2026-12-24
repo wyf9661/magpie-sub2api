@@ -110,6 +110,16 @@ test('index exports only the default factory and a non-callable _internal helper
   assert.equal(pluginModule._internal.MODEL_DEFAULTS, MODEL_DEFAULTS);
 });
 
+test('own-plugin spec matching accepts both repository names and rejects forks', () => {
+  assert.equal(pluginInternals.ownPluginSpec('github:wyf9661/magpie-sub2api'), true);
+  assert.equal(pluginInternals.ownPluginSpec('github:wyf9661/magpie-sub2api#feature/refactor'), true);
+  assert.equal(pluginInternals.ownPluginSpec('github:wyf9661/magpie-sub2api-at'), true);
+  assert.equal(pluginInternals.ownPluginSpec('github:wyf9661/magpie-sub2api-at#dd6805e'), true);
+  assert.equal(pluginInternals.ownPluginSpec('github:wyf9661/magpie-sub2api-fork#abc'), false);
+  assert.equal(pluginInternals.ownPluginSpec('github:other/magpie-sub2api#abc'), false);
+  assert.equal(pluginInternals.ownPluginSpec(''), false);
+});
+
 test('config adds only the sentinel Sub2API provider and preserves user config', async () => {
   const { value } = await hooks();
   const fresh = { provider: { other: { name: 'Keep me' } } };

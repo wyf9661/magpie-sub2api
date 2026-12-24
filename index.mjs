@@ -757,6 +757,12 @@ function derivedProviderId(site, used = new Set(), preferred) {
   return candidate.slice(0, 64)
 }
 
+// The repository used to be named magpie-sub2api-at: plugin-providers.json
+// entries from before the rename still carry that spec, so both names count
+// as this plugin's own.
+const OWN_PLUGIN_SPEC = /^github:wyf9661\/magpie-sub2api(?:-at)?(?:#[A-Za-z0-9._/-]+)?$/i
+const ownPluginSpec = (spec) => OWN_PLUGIN_SPEC.test(String(spec ?? ""))
+
 async function externalProviderIds(directory) {
   const own = new Set([ID, `${ID}-add`])
   const foreign = new Set()
@@ -773,7 +779,7 @@ async function externalProviderIds(directory) {
   const pluginItems = await readDoc("plugin-providers.json")
   for (const item of pluginItems) {
     if (!item || typeof item !== "object") continue
-    const ownItem = String(item.spec ?? "").includes("magpie-sub2api-at")
+    const ownItem = ownPluginSpec(item.spec)
     if (ownItem) {
       if (typeof item.id === "string") own.add(item.id)
     } else {
@@ -1145,5 +1151,5 @@ export const _internal = {
   protocolChoice, operationChoice, protocolNpm, protocolForAuth, protocolFromUrl,
   modelRequest, runModelRequest, selectRouteForRequest, parseNamespacedApiId,
   savedApiKeys, catalogFromSources, safeMessage, MODEL_DEFAULTS,
-  normalizeResponsesRequest, siteRegistry, siteAtSlot, server,
+  normalizeResponsesRequest, siteRegistry, siteAtSlot, ownPluginSpec, server,
 }

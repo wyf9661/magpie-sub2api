@@ -1,4 +1,4 @@
-# magpie-sub2api-at
+# magpie-sub2api
 
 把每个 Sub2API 站点注册为 Magpie 的**独立供应商列表项**：每个站点拥有自己的 provider ID、账号登录、模型目录、余额、签到和请求路由；首次兼容旧账号的站点继续使用 `sub2api`，后续站点使用 `sub2api-site-*`。账号级登录支持访问令牌 AT 或邮箱密码，**只读同步账号下已有 API Key**（不会创建、删除或修改上游 Key）。
 
@@ -70,7 +70,7 @@ node scripts/migrate-gpt-auth.mjs --config-dir /data/magpie/config --apply
 ## 安装
 
 ```sh
-magpie plugin add github:wyf9661/magpie-sub2api-at
+magpie plugin add github:wyf9661/magpie-sub2api
 # 或本地目录
 magpie plugin add ./plugins-local/sub2api-account
 ```

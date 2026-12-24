@@ -1,5 +1,5 @@
 {
-  "name": "magpie-sub2api-at",
+  "name": "magpie-sub2api",
   "version": "0.2.0",
   "description": "Sub2API account-level provider for Magpie: access-token sign-in, wallet balance, all API keys and group-aware model routing",
   "type": "module",
@@ -25,11 +25,10 @@
     "opencode-plugin",
     "provider",
     "sub2api",
-    "sub2api-at",
     "checkin"
   ],
   "magpie": {
-    "name": "Sub2API AT",
+    "name": "Sub2API",
     "summary": {
       "zh": "Sub2API 账号级接入：访问令牌登录、钱包余额、全部 API Key 与分组感知的模型路由。",
       "en": "Sub2API account-level provider: access-token sign-in, wallet balance, all API keys and group-aware routing."
@@ -38,11 +37,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/wyf9661/magpie-sub2api-at.git"
+    "url": "git+https://github.com/wyf9661/magpie-sub2api.git"
   },
-  "homepage": "https://github.com/wyf9661/magpie-sub2api-at",
+  "homepage": "https://github.com/wyf9661/magpie-sub2api",
   "bugs": {
-    "url": "https://github.com/wyf9661/magpie-sub2api-at/issues"
+    "url": "https://github.com/wyf9661/magpie-sub2api/issues"
   },
   "engines": {
     "node": ">=20"
