@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { site00, site01, site02 } from '../site-plugins.mjs';
+import { site00, site01, site02, site03 } from '../site-plugins.mjs';
 
 const json = data => Response.json({ code: 0, data });
 
@@ -43,7 +43,7 @@ test('provider models restores legacy per-group model ids kept in providers.json
   const directory = await fixture(t);
   const aliasId = 'shared-model@sub2api:g1:k1';
   await writeFile(join(directory, 'providers.json'), JSON.stringify({
-    providers: [{ id: 'sub2api', models: [], delisted: [aliasId] }],
+    providers: [{ id: 'sub2api', models: [aliasId], delisted: [] }],
   }));
   const first = await site00({ directory });
   const auth = {
@@ -70,6 +70,31 @@ test('provider models restores legacy per-group model ids kept in providers.json
   });
 });
 
+test('delisted legacy model ids are not restored', async t => {
+  const directory = await fixture(t);
+  const aliasId = 'shared-model@sub2api:g1:k1';
+  await writeFile(join(directory, 'providers.json'), JSON.stringify({
+    providers: [{ id: 'sub2api', models: [], delisted: [aliasId] }],
+  }));
+  const first = await site00({ directory });
+  const auth = {
+    type: 'api', key: 'key-one',
+    metadata: {
+      site: 'https://one.example.test', protocol: 'auto', apiKeyId: 1,
+      apiKeys: [
+        { id: 1, key: 'key-one', usable: true, unlimited: true, remaining: 0, active: true, platform: 'openai', groupId: 1, groupName: 'One' },
+        { id: 2, key: 'key-two', usable: true, unlimited: true, remaining: 0, platform: 'openai', groupId: 2, groupName: 'Two' },
+      ],
+    },
+  };
+  await withFetch(async () => Response.json({ object: 'list', data: [{ id: 'shared-model', name: 'Shared Model' }] }),
+    async () => {
+      const models = await first.provider.models({}, { auth });
+      assert.ok(models['shared-model']);
+      assert.equal(models[aliasId], undefined);
+    });
+});
+
 test('a saved add-slot auth is assigned a stable site provider and keeps a fresh add slot', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'sub2api-add-reload-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -87,6 +112,47 @@ test('a saved add-slot auth is assigned a stable site provider and keeps a fresh
   const second = await site01({ directory });
   assert.equal(first.auth.provider, 'sub2api-legacy-example-test');
   assert.equal(second.auth.provider, 'sub2api-add');
+});
+
+test('derived site provider ids avoid external providers, route groups and the add slot', async t => {
+  const directory = await fixture(t);
+  await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify({
+    sub2api: {
+      type: 'api', key: KEY,
+      metadata: {
+        site: 'https://one.example.test', siteName: 'First Site', email: 'one@example.test',
+        protocol: 'auto', accessToken: 'access-one', apiKeyId: 1,
+        apiKeys: [{ id: 1, key: KEY, usable: true, unlimited: true, remaining: 0, active: true }],
+      },
+    },
+    'sub2api#second': {
+      type: 'api', key: KEY,
+      metadata: {
+        site: 'https://two.example.test', email: 'two@example.test',
+        protocol: 'auto', accessToken: 'access-two', apiKeyId: 2,
+        apiKeys: [{ id: 2, key: KEY, usable: true, unlimited: true, remaining: 0, active: true }],
+      },
+    },
+    'sub2api#third': {
+      type: 'api', key: KEY,
+      metadata: {
+        site: 'https://legacy.example.test', email: 'legacy@example.test',
+        protocol: 'auto', accessToken: 'access-three', apiKeyId: 3,
+        apiKeys: [{ id: 3, key: KEY, usable: true, unlimited: true, remaining: 0, active: true }],
+      },
+    },
+  }));
+  await writeFile(join(directory, 'providers.json'), JSON.stringify({
+    providers: [{ id: 'sub2api-two-example-test', name: 'Foreign' }],
+    groups: [{ id: 'sub2api-legacy-example-test', members: [] }],
+  }));
+  const [first, second, third, add] = await Promise.all([
+    site00({ directory }), site01({ directory }), site02({ directory }), site03({ directory }),
+  ]);
+  assert.equal(first.auth.provider, 'sub2api');
+  assert.equal(second.auth.provider, 'sub2api-legacy-example-test-879b21fa');
+  assert.notEqual(third.auth.provider, 'sub2api-two-example-test');
+  assert.equal(add.auth.provider, 'sub2api-add');
 });
 
 test('named site slots expose one independent Sub2API provider per configured site plus an add-site slot', async t => {

@@ -748,13 +748,50 @@ function siteSlug(site) {
 }
 
 function derivedProviderId(site, used = new Set(), preferred) {
-  if (typeof preferred === "string" && PROVIDER_RE.test(preferred) && preferred.startsWith(`${ID}-`) && !used.has(preferred)) return preferred
-  const base = `${ID}-${siteSlug(site)}`
-  let candidate = base.slice(0, 64)
-  if (!used.has(candidate) && candidate !== ID) return candidate
+  if (typeof preferred === "string" && PROVIDER_RE.test(preferred) && preferred.startsWith(`${ID}-`) &&
+      preferred !== `${ID}-add` && !used.has(preferred)) return preferred
+  const base = `${ID}-${siteSlug(site)}`.slice(0, 64)
   const digest = createHash("sha256").update(normalizeSite(site)).digest("hex").slice(0, 8)
-  candidate = `${base.slice(0, 55)}-${digest}`
+  let candidate = base
+  if (used.has(candidate) || candidate === `${ID}-add` || candidate === ID) candidate = `${base.slice(0, 55)}-${digest}`
   return candidate.slice(0, 64)
+}
+
+async function externalProviderIds(directory) {
+  const own = new Set([ID, `${ID}-add`])
+  const foreign = new Set()
+  const readDoc = async name => {
+    try {
+      const parsed = JSON.parse(await readFile(join(directory, name), "utf8"))
+      if (Array.isArray(parsed)) return parsed
+      if (!isObject(parsed)) return []
+      if (Array.isArray(parsed.providers)) return parsed.providers
+      if (isObject(parsed.providers)) return Object.values(parsed.providers)
+      return Object.values(parsed)
+    } catch { return [] }
+  }
+  const pluginItems = await readDoc("plugin-providers.json")
+  for (const item of pluginItems) {
+    if (!item || typeof item !== "object") continue
+    const ownItem = String(item.spec ?? "").includes("magpie-sub2api-at")
+    if (ownItem) {
+      if (typeof item.id === "string") own.add(item.id)
+    } else {
+      if (typeof item.id === "string") foreign.add(item.id)
+      if (typeof item.provider === "string") foreign.add(item.provider)
+    }
+  }
+  const providers = await readDoc("providers.json")
+  for (const item of providers) {
+    if (item && typeof item.id === "string" && !own.has(item.id)) foreign.add(item.id)
+  }
+  try {
+    const parsed = JSON.parse(await readFile(join(directory, "providers.json"), "utf8"))
+    const groups = Array.isArray(parsed?.groups) ? parsed.groups
+      : isObject(parsed?.groups) ? Object.values(parsed.groups) : []
+    for (const item of groups) if (item && typeof item.id === "string") foreign.add(item.id)
+  } catch {}
+  return foreign
 }
 
 function authSite(record) {
@@ -778,8 +815,7 @@ async function providerKeptModelIds(directory, providerId) {
       : isObject(parsed?.providers) ? Object.values(parsed.providers) : []
     const record = providers.find((item) => item && item.id === providerId)
     if (!record) return []
-    return [...new Set([...(Array.isArray(record.models) ? record.models : []),
-      ...(Array.isArray(record.delisted) ? record.delisted : [])])]
+    return (Array.isArray(record.models) ? record.models : [])
       .filter((id) => typeof id === "string" && id)
   } catch { return [] }
 }
@@ -823,12 +859,13 @@ async function siteRegistry(directory) {
     const bb = b.records.some((item) => item.key === ID) ? 0 : 1
     return aa - bb || a.site.localeCompare(b.site)
   })
-  const used = new Set()
+  const external = await externalProviderIds(directory)
+  const used = new Set(external)
   const entries = []
   for (const group of ordered) {
     let providerId = preferredProviderId(group)
     if (!providerId || providerId === `${ID}-add` || used.has(providerId)) {
-      const preferred = providerId === `${ID}-add` ? undefined : providerId
+      const preferred = providerId === `${ID}-add` || external.has(providerId) ? undefined : providerId
       if (group.records.some((item) => item.key === ID) && !used.has(ID)) providerId = ID
       else providerId = derivedProviderId(group.site, used, preferred)
     }
