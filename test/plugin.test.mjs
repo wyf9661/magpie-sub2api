@@ -220,7 +220,7 @@ test('provider.models fetches /v1/models with the model key and builds per-accou
     const claude = models['claude-synthetic'];
     assert.equal(claude.id, 'claude-synthetic');
     assert.equal(claude.api.url, `${SITE}/v1`);
-    assert.equal(claude.api.id, 'claude-synthetic@sub2api:kactive');
+    assert.equal(claude.api.id, 'claude-synthetic');
     assert.equal(claude.api.npm, '@ai-sdk/anthropic');
     assert.deepEqual(claude.limit, { context: 123456, output: 4096 });
     assert.equal(claude.capabilities.toolcall, true);
@@ -342,7 +342,7 @@ test('loader preserves method/body override semantics and rejects cross-site, ha
   }
 });
 
-test('provider.models merges every saved key and namespaces conflicting API ids by group', async () => {
+test('provider.models merges every saved key and namespaces models whose groups use different protocols', async () => {
   const { value } = await hooks();
   const auth = {
     type: 'api', key: MODEL_KEY,
@@ -369,9 +369,9 @@ test('provider.models merges every saved key and namespaces conflicting API ids 
     assert.deepEqual(Object.keys(models).sort(), [
       'claude-only', 'gpt-only', 'shared-model@sub2api:g1:k11', 'shared-model@sub2api:g2:k22'
     ]);
-    assert.equal(models['claude-only'].api.id, 'claude-only@sub2api:g1:k11');
+    assert.equal(models['claude-only'].api.id, 'claude-only');
     assert.equal(models['claude-only'].api.npm, '@ai-sdk/anthropic');
-    assert.equal(models['gpt-only'].api.id, 'gpt-only@sub2api:g2:k22');
+    assert.equal(models['gpt-only'].api.id, 'gpt-only');
     assert.equal(models['gpt-only'].api.npm, '@ai-sdk/openai');
     const sharedMessages = models['shared-model@sub2api:g1:k11'];
     const sharedResponses = models['shared-model@sub2api:g2:k22'];
@@ -586,7 +586,7 @@ test('loader uses the key encoded after the group when same-group keys list diff
   } finally { q.restore(); }
 });
 
-test('provider.models keeps same-group keys per model in the API id namespace', async () => {
+test('provider.models keeps same-group keys per model in the plain model route', async () => {
   const { value } = await hooks();
   const auth = {
     type: 'api', key: MODEL_KEY,
@@ -602,8 +602,8 @@ test('provider.models keeps same-group keys per model in the API id namespace', 
   try {
     const models = await value.provider.models({}, { auth });
     assert.deepEqual(Object.keys(models).sort(), ['model-a', 'model-b']);
-    assert.equal(models['model-a'].api.id, 'model-a@sub2api:g1:k11');
-    assert.equal(models['model-b'].api.id, 'model-b@sub2api:g1:k12');
+    assert.equal(models['model-a'].api.id, 'model-a');
+    assert.equal(models['model-b'].api.id, 'model-b');
     assert.equal(models['model-a'].name, 'Model A');
     assert.equal(models['model-b'].name, 'Model B');
   } finally { q.restore(); }
@@ -683,5 +683,202 @@ test('loader enforces the configured site path prefix and fails missing keys/ups
     const response = await loader.fetch(`${SITE}/v1/models`);
     assert.equal(response.status, 502);
     assert.equal(q.calls.length, 1);
+  } finally { q.restore(); }
+});
+
+test('same-protocol groups merge into one clean model and fail over in preferred group order', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, protocol: 'auto', apiKeyId: 11, preferredGroups: ['公益', '稳定'],
+      apiKeys: [
+        { id: 11, key: MODEL_KEY, platform: 'openai', groupId: 8, groupName: '稳定', unlimited: true, remaining: 0, active: true },
+        { id: 22, key: MODEL_KEY_TWO, platform: 'openai', groupId: 14, groupName: '公益', unlimited: true, remaining: 0 }
+      ]
+    }
+  };
+  const q = mockFetch(
+    list([{ id: 'shared-model', name: 'Shared Model' }]),
+    list([{ id: 'shared-model', name: 'Shared Model' }, { id: 'paid-only', name: 'Paid Only' }]),
+    new Response('limited', { status: 429 }),
+    new Response('ok'),
+    new Response('paid-ok')
+  );
+  try {
+    const models = await value.provider.models({}, { auth });
+    assert.deepEqual(Object.keys(models).sort(), ['paid-only', 'shared-model']);
+    assert.equal(models['shared-model'].id, 'shared-model');
+    assert.equal(models['shared-model'].api.id, 'shared-model');
+    assert.equal(models['shared-model'].name, 'Shared Model');
+    assert.equal(models['paid-only'].api.id, 'paid-only');
+    assert.equal(models['paid-only'].name, 'Paid Only');
+
+    const loader = await value.auth.loader(async () => auth);
+    const result = await loader.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', body: JSON.stringify({ model: 'shared-model', input: 'x' }),
+      headers: { 'content-type': 'application/json', cookie: 'synthetic-cookie-value', 'x-api-key': 'synthetic-web-key' }
+    }));
+    assert.equal(await result.text(), 'ok');
+    const calls = q.calls.filter((call) => call.input instanceof Request && call.input.url.endsWith('/v1/responses'));
+    assert.equal(calls.length, 2);
+    // 公益 (key 22) is preferred and tried first; the 429 fails over to 稳定 (key 11)
+    assert.equal(calls[0].input.headers.get('authorization'), `Bearer ${MODEL_KEY_TWO}`);
+    assert.equal(calls[1].input.headers.get('authorization'), `Bearer ${MODEL_KEY}`);
+    assert.deepEqual(JSON.parse(await calls[1].input.text()), { model: 'shared-model', input: 'x' });
+    assert.equal(calls[1].input.headers.get('cookie'), null);
+    assert.equal(calls[1].input.headers.get('x-api-key'), null);
+
+    const paid = await loader.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', body: JSON.stringify({ model: 'paid-only', input: 'y' })
+    }));
+    assert.equal(await paid.text(), 'paid-ok');
+    const paidCall = q.calls[q.calls.length - 1];
+    assert.equal(paidCall.input.headers.get('authorization'), `Bearer ${MODEL_KEY_TWO}`);
+    assert.deepEqual(JSON.parse(await paidCall.input.text()), { model: 'paid-only', input: 'y' });
+  } finally { q.restore(); }
+});
+
+test('preferred groups order request keys even before a model list is cached', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, protocol: 'auto', preferredGroups: ['公益', '稳定'],
+      apiKeys: [
+        { id: 11, key: MODEL_KEY, platform: 'openai', groupId: 8, groupName: '稳定', unlimited: true, remaining: 0, active: true },
+        { id: 22, key: MODEL_KEY_TWO, platform: 'openai', groupId: 14, groupName: '公益', unlimited: true, remaining: 0 }
+      ]
+    }
+  };
+  const loader = await value.auth.loader(async () => auth);
+  const q = mockFetch(new Response('ok'));
+  try {
+    const result = await loader.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', body: JSON.stringify({ model: 'any-model', input: 'x' })
+    }));
+    assert.equal(await result.text(), 'ok');
+    assert.equal(q.calls.length, 1);
+    assert.equal(q.calls[0].input.headers.get('authorization'), `Bearer ${MODEL_KEY_TWO}`);
+  } finally { q.restore(); }
+});
+
+test('loader fails over across keys on retryable failures and returns the last failure when all fail', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, protocol: 'chat', preferredGroups: [14, 8],
+      apiKeys: [
+        { id: 11, key: MODEL_KEY, platform: 'openai', groupId: 8, unlimited: true, remaining: 0, active: true },
+        { id: 22, key: MODEL_KEY_TWO, platform: 'openai', groupId: 14, unlimited: true, remaining: 0 }
+      ]
+    }
+  };
+  const loader = await value.auth.loader(async () => auth);
+  let q = mockFetch(new TypeError('network down'), new Response('second-ok'));
+  try {
+    const result = await loader.fetch(new Request(`${SITE}/v1/chat/completions`, {
+      method: 'POST', body: JSON.stringify({ model: 'any-model', messages: [] })
+    }));
+    assert.equal(await result.text(), 'second-ok');
+    assert.equal(q.calls.length, 2);
+    assert.equal(q.calls[0].input.headers.get('authorization'), `Bearer ${MODEL_KEY_TWO}`);
+    assert.equal(q.calls[1].input.headers.get('authorization'), `Bearer ${MODEL_KEY}`);
+  } finally { q.restore(); }
+
+  q = mockFetch(new Response('a', { status: 400 }));
+  try {
+    const result = await loader.fetch(new Request(`${SITE}/v1/chat/completions`, {
+      method: 'POST', body: JSON.stringify({ model: 'any-model', messages: [] })
+    }));
+    assert.equal(result.status, 400);
+    assert.equal(q.calls.length, 1);
+  } finally { q.restore(); }
+
+  q = mockFetch(new Response('busy', { status: 503 }), new Response('busy-again', { status: 429 }));
+  try {
+    const result = await loader.fetch(new Request(`${SITE}/v1/chat/completions`, {
+      method: 'POST', body: JSON.stringify({ model: 'any-model', messages: [] })
+    }));
+    assert.equal(result.status, 429);
+    assert.equal(await result.text(), 'busy-again');
+    assert.equal(q.calls.length, 2);
+  } finally { q.restore(); }
+});
+
+
+test('a retained retryable failure keeps a readable body when later keys fail on the network', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, protocol: 'auto', preferredGroups: ['公益', '稳定'],
+      apiKeys: [
+        { id: 11, key: MODEL_KEY, platform: 'openai', groupId: 8, groupName: '稳定', unlimited: true, remaining: 0, active: true },
+        { id: 22, key: MODEL_KEY_TWO, platform: 'openai', groupId: 14, groupName: '公益', unlimited: true, remaining: 0 }
+      ]
+    }
+  };
+  const loader = await value.auth.loader(async () => auth);
+  const q = mockFetch(new Response('rate limited', { status: 429 }), new TypeError('network down'));
+  try {
+    const result = await loader.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', body: JSON.stringify({ model: 'any-model', input: 'x' })
+    }));
+    assert.equal(result.status, 429);
+    assert.equal(await result.text(), 'rate limited');
+    assert.equal(q.calls.length, 2);
+  } finally { q.restore(); }
+});
+
+test('failover replays an init body and retries moved-model responses', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, protocol: 'auto', preferredGroups: ['公益', '稳定'],
+      apiKeys: [
+        { id: 11, key: MODEL_KEY, platform: 'openai', groupId: 8, groupName: '稳定', unlimited: true, remaining: 0, active: true },
+        { id: 22, key: MODEL_KEY_TWO, platform: 'openai', groupId: 14, groupName: '公益', unlimited: true, remaining: 0 }
+      ]
+    }
+  };
+  const loader = await value.auth.loader(async () => auth);
+  const q = mockFetch(new Response('missing', { status: 404 }), new Response('ok'));
+  try {
+    const result = await loader.fetch(`${SITE}/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'any-model', input: 'x' })
+    });
+    assert.equal(await result.text(), 'ok');
+    assert.equal(q.calls.length, 2);
+    assert.equal(q.calls[0].input.headers.get('authorization'), `Bearer ${MODEL_KEY_TWO}`);
+    assert.equal(q.calls[1].input.headers.get('authorization'), `Bearer ${MODEL_KEY}`);
+    assert.deepEqual(JSON.parse(await q.calls[0].input.text()), { model: 'any-model', input: 'x' });
+    assert.deepEqual(JSON.parse(await q.calls[1].input.text()), { model: 'any-model', input: 'x' });
+  } finally { q.restore(); }
+});
+
+test('merged model limits stay within the smallest window across groups', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, protocol: 'auto', preferredGroups: ['公益', '稳定'],
+      apiKeys: [
+        { id: 11, key: MODEL_KEY, platform: 'openai', groupId: 8, groupName: '稳定', unlimited: true, remaining: 0, active: true },
+        { id: 22, key: MODEL_KEY_TWO, platform: 'openai', groupId: 14, groupName: '公益', unlimited: true, remaining: 0 }
+      ]
+    }
+  };
+  const q = mockFetch(
+    list([{ id: 'shared-model', name: 'Shared Model', context_length: 1000000 }]),
+    list([{ id: 'shared-model', name: 'Shared Model', context_length: 128000 }])
+  );
+  try {
+    const models = await value.provider.models({}, { auth });
+    assert.equal(models['shared-model'].limit.context, 128000);
   } finally { q.restore(); }
 });

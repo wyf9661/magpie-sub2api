@@ -124,7 +124,7 @@ test('panel auth without a key snapshot migrates and preserves the signed-in key
   );
   try {
     const models = await value.provider.models({}, { auth });
-    assert.equal(models['claude-migrated'].api.id, 'claude-migrated@sub2api:g1:k11');
+    assert.equal(models['claude-migrated'].api.id, 'claude-migrated');
     assert.equal(saves.length, 1);
     const saved = saves[0];
     assert.deepEqual(saved.path, { id: ID });

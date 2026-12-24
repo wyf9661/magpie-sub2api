@@ -57,8 +57,34 @@ function mergeItem(current, next) {
   }
 }
 
+function preferenceText(entry) {
+  if (typeof entry === "number" && Number.isFinite(entry)) return String(entry)
+  return typeof entry === "string" ? entry.trim() : ""
+}
+
+function normalizedPreference(value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  for (const entry of value) {
+    const text = preferenceText(entry)
+    if (text && !out.includes(text)) out.push(text)
+  }
+  return out
+}
+
+function preferenceRank(entry, preference) {
+  if (!preference.length) return -1
+  const names = [entry.groupName, entry.groupId === undefined || entry.groupId === null ? "" : String(entry.groupId)]
+    .filter((name) => typeof name === "string" && name)
+  for (let index = 0; index < preference.length; index++) {
+    if (names.includes(preference[index])) return index
+  }
+  return -1
+}
+
 function buildCatalog(sources, options = {}) {
   const namespaced = options.namespace !== false
+  const preference = normalizedPreference(options.groupPreference)
   const groups = new Map()
   for (const source of Array.isArray(sources) ? sources : []) {
     if (!source || !Array.isArray(source.items) || typeof source.npm !== "string") continue
@@ -89,47 +115,79 @@ function buildCatalog(sources, options = {}) {
   const models = Object.create(null)
   const routes = Object.create(null)
 
+  const addModel = (exposedId, apiId, upstreamId, item, npm, keyIds, displayName) => {
+    if (used.has(exposedId) || BLOCKED_IDS.has(exposedId)) return
+    used.add(exposedId)
+    const model = {
+      id: exposedId,
+      name: displayName,
+      limit: {
+        context: positive(item.context) ? item.context : MODEL_DEFAULTS.limit.context,
+        output: positive(item.output) ? item.output : MODEL_DEFAULTS.limit.output,
+      },
+      capabilities: {
+        temperature: true,
+        toolcall: true,
+        reasoning: true,
+        input: { text: true },
+        output: { text: true },
+      },
+      tool_call: true,
+      reasoning: true,
+    }
+    if (typeof options.apiUrl === "string" && options.apiUrl) {
+      model.api = { id: apiId, url: options.apiUrl, npm }
+    }
+    Object.defineProperty(models, exposedId, { value: model, enumerable: true, configurable: true, writable: true })
+    Object.defineProperty(routes, apiId, {
+      value: { id: upstreamId, npm, keys: keyIds },
+      enumerable: true, configurable: true, writable: true,
+    })
+  }
+
   for (const upstreamId of upstreamIds) {
     const entries = [...groups.get(upstreamId).entries()]
       .map(([token, entry]) => ({ token, ...entry, keyIds: [...entry.keyIds].sort() }))
-      .sort((a, b) => a.token.localeCompare(b.token))
+      .map((entry) => ({ ...entry, rank: preferenceRank(entry, preference) }))
+      .sort((a, b) => {
+        const ar = a.rank < 0 ? Number.MAX_SAFE_INTEGER : a.rank
+        const br = b.rank < 0 ? Number.MAX_SAFE_INTEGER : b.rank
+        return ar - br || a.token.localeCompare(b.token)
+      })
+    // Same-protocol groups merge into one clean model id: the request router
+    // walks every key in group preference order and falls back on failure.
+    // Groups serving different protocols keep the per-group namespace so each
+    // route keeps a unique id and its own protocol.
+    const mergeGroups = !namespaced || new Set(entries.map((entry) => entry.npm)).size === 1
+    if (mergeGroups) {
+      let item = null
+      const keyIds = []
+      const items = []
+      for (const entry of entries) {
+        if (!entry.item) continue
+        items.push(entry.item)
+        item = mergeItem(item, entry.item)
+        for (const id of entry.keyIds) if (!keyIds.includes(id)) keyIds.push(id)
+      }
+      if (!item) continue
+      // Keep the smallest window any candidate group offers: a request too
+      // large for the preferred group would fail there before failing over.
+      item = {
+        ...item,
+        context: Math.min(...items.map((entryItem) => positive(entryItem.context) ? entryItem.context : MODEL_DEFAULTS.limit.context)),
+        output: Math.min(...items.map((entryItem) => positive(entryItem.output) ? entryItem.output : MODEL_DEFAULTS.limit.output)),
+      }
+      addModel(upstreamId, upstreamId, upstreamId, item, entries[0].npm, keyIds, item.name)
+      continue
+    }
     for (const entry of entries) {
       const group = entry.token
       const chosenKey = entry.keyIds[0]
       const apiToken = group.startsWith("g") && chosenKey ? `${group}:k${encodeId(chosenKey)}` : group
-      const apiId = namespaced ? `${upstreamId}${MARKER}${apiToken}` : upstreamId
-      const exposedId = entries.length === 1 ? upstreamId : apiId
-      if (used.has(exposedId) || BLOCKED_IDS.has(exposedId)) continue
-      used.add(exposedId)
+      const apiId = `${upstreamId}${MARKER}${apiToken}`
       const item = entry.item
-      const displayName = entries.length > 1 ? `${item.name} \u00b7 ${groupLabel(entry)}` : item.name
-      const model = {
-        id: exposedId,
-        name: displayName,
-        limit: {
-          context: positive(item.context) ? item.context : MODEL_DEFAULTS.limit.context,
-          output: positive(item.output) ? item.output : MODEL_DEFAULTS.limit.output,
-        },
-        capabilities: {
-          temperature: true,
-          toolcall: true,
-          reasoning: true,
-          input: { text: true },
-          output: { text: true },
-        },
-        tool_call: true,
-        reasoning: true,
-      }
-      if (typeof options.apiUrl === "string" && options.apiUrl) {
-        model.api = { id: apiId, url: options.apiUrl, npm: entry.npm }
-      }
-      Object.defineProperty(models, exposedId, { value: model, enumerable: true, configurable: true, writable: true })
-      const route = {
-        id: upstreamId,
-        npm: entry.npm,
-        keys: entry.keyIds,
-      }
-      Object.defineProperty(routes, apiId, { value: route, enumerable: true, configurable: true, writable: true })
+      const displayName = `${item.name} \u00b7 ${groupLabel(entry)}`
+      addModel(apiId, apiId, upstreamId, item, entry.npm, entry.keyIds, displayName)
     }
   }
 

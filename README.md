@@ -15,8 +15,11 @@
 - **账号级登录**：站点 + `accessToken`（+ 可选 `refreshToken`），也兼容上游的邮箱 + 密码登录。
   AT 过期时使用 `refreshToken` 续期，并安全写回轮换后的 access/refresh token。
 - **余额**：默认 `GET /api/v1/auth/me`，按钱包余额而不是单个 Key；站点可配置同源余额查询路径。
-- **多 Key（只读）**：仅通过 `GET /api/v1/keys` 分页读取账号下已有 Key；每个 Key 的模型分别读取后合并；
-  跨分组同名模型带 `@sub2api:g<组>` 后缀，避免路由到错误的分组。代码中没有创建、删除或修改 Key 的调用路径。
+- **多 Key（只读）**：仅通过 `GET /api/v1/keys` 分页读取账号下已有 Key；每个 Key 的模型分别读取后合并。
+  同一模型只暴露一个干净的模型 id（上游模型名，不带分组后缀）；请求按账号 metadata 的 `preferredGroups`
+  （分组名或分组 ID 的列表，字符串或数字均可，如 `["公益","稳定"]`）顺序依次尝试各分组的 Key，遇到 429/5xx/401/403/404/408
+  或网络错误自动切换到下一个候选 Key。只有不同分组使用不同协议（Anthropic/OpenAI 等）时才保留
+  `@sub2api:g<组>` 命名空间，保证每个路由 id 唯一且协议匹配。代码中没有创建、删除或修改 Key 的调用路径。
 - **模型**：`/v1/models`；按模型名和分组选择协议（Anthropic Messages / OpenAI Responses /
   Chat Completions / Gemini）。迁移 GPT 站点时默认固定为 OpenAI Responses。
 - **请求兼容**：Responses 请求会删除 `previous_response_id`、设置 `store:false`，并把 system/developer 输入提升为 `instructions`；Claude 模型补充所需的 CLI 身份。账号 metadata 可保存 `userAgent` 和安全的 `requestHeaders`，模型列表与推理请求都会使用。
@@ -45,6 +48,7 @@ magpie plugin login sub2api 2   # 访问令牌 AT + refresh token（本项目新
 - `checkinClaimPath` / `checkinClaimUrl`：签到领取路径，默认 `/api/v1/redeem/checkin`。
 - `usageStatsPath` / `usageStatsUrl`：可选的累计/今日用量统计路径；读取 `total_actual_cost`、`today_actual_cost`、`today_requests`、`today_tokens`。
 - `checkinFormat`：迁移站点可设为 `panel`、`redeem`、`signin`、`custom`、`claim` 或 `perks`，分别解析对应站点的状态/领取响应；`none` 表示站点没有签到。
+- `preferredGroups`：可选，分组名或分组 ID 的数组（字符串或数字均可，如 `["公益", "稳定"]`、`[14, 8]`）；同名模型在多个分组都可用时按此顺序优先选 Key，未列出的分组排在后面。
 
 所有自定义值都必须解析为与站点同源、根相对的路径；拒绝跨域 URL、userinfo、query、fragment、
 点段、反斜杠、控制字符、空字节和双斜杠等不安全形式。校验在本地完成，失败时不发请求、不回显凭据。

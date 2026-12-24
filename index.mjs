@@ -316,6 +316,41 @@ function resolveRouteKeys(auth, ids) {
   return ids.map((id) => byId.get(String(id))).filter(Boolean)
 }
 
+function preferredGroupsOf(auth) {
+  const value = meta(auth, "preferredGroups")
+  if (!Array.isArray(value)) return []
+  const out = []
+  for (const entry of value) {
+    const text = typeof entry === "number" && Number.isFinite(entry) ? String(entry) : typeof entry === "string" ? entry.trim() : ""
+    if (text && !out.includes(text)) out.push(text)
+  }
+  return out
+}
+
+function groupRank(key, preference) {
+  if (!preference.length) return -1
+  const names = [key.groupName, hasId(key.groupId) ? String(key.groupId) : ""].filter(Boolean).map(String)
+  for (let index = 0; index < preference.length; index++) {
+    if (names.includes(preference[index])) return index
+  }
+  return -1
+}
+
+// orderedByPreference puts the keys of the groups metadata.preferredGroups
+// names first, in that order; other groups follow as they came.
+function orderedByPreference(keys, auth) {
+  const preference = preferredGroupsOf(auth)
+  if (!preference.length) return keys
+  return keys
+    .map((key, index) => ({ key, index, rank: groupRank(key, preference) }))
+    .sort((a, b) => {
+      const ar = a.rank < 0 ? Number.MAX_SAFE_INTEGER : a.rank
+      const br = b.rank < 0 ? Number.MAX_SAFE_INTEGER : b.rank
+      return ar - br || a.index - b.index
+    })
+    .map((entry) => entry.key)
+}
+
 function selectRouteForRequest(auth, apiId, npm) {
   const keys = savedApiKeys(auth)
   if (!keys.length) return { error: errorBody(401, "sub2api_model_key_missing", "Sub2API 模型 Key 缺失，请重新登录") }
@@ -327,7 +362,9 @@ function selectRouteForRequest(auth, apiId, npm) {
     }
     const candidates = resolveRouteKeys(auth, route.keys)
       .filter((key) => !npm || protocolNpm(protocolChoice(meta(auth, "protocol")), key.platform) === npm)
-    if (candidates.length) return { key: candidates[0], apiId, raw: typeof route.id === "string" ? route.id : apiId }
+    if (candidates.length) {
+      return { keys: orderedByPreference(candidates, auth), apiId, raw: typeof route.id === "string" ? route.id : apiId }
+    }
   }
   const parsed = parseNamespacedApiId(apiId)
   if (parsed) {
@@ -339,15 +376,17 @@ function selectRouteForRequest(auth, apiId, npm) {
       if (preferred) candidates = [preferred, ...candidates.filter((key) => !sameId(key.id, parsed.keyId))]
     }
     const matching = npm ? candidates.filter((key) => protocolNpm(protocolChoice(meta(auth, "protocol")), key.platform) === npm) : candidates
-    if (matching.length) return { key: matching[0], apiId, raw: parsed.raw }
+    if (matching.length) return { keys: matching, apiId, raw: parsed.raw }
     return { error: errorBody(404, "sub2api_model_protocol_mismatch", "该模型的 API 协议与账户中的分组不匹配") }
   }
-  if (npm) {
-    const candidates = keys.filter((key) => protocolNpm(protocolChoice(meta(auth, "protocol")), key.platform) === npm)
-    if (candidates.length) return { key: candidates[0], apiId, raw: route && typeof route.id === "string" ? route.id : apiId }
+  const candidates = orderedByPreference(
+    npm ? keys.filter((key) => protocolNpm(protocolChoice(meta(auth, "protocol")), key.platform) === npm) : keys,
+    auth
+  )
+  if (!candidates.length) {
     return { error: errorBody(404, "sub2api_model_protocol_mismatch", "该模型的 API 协议与账户中的分组不匹配") }
   }
-  return { key: keys[0], apiId, raw: apiId }
+  return { keys: candidates, apiId, raw: apiId }
 }
 
 function bodyText(body) {
@@ -464,26 +503,56 @@ function modelRequest(input, init = {}, site, key, auth) {
   return { request }
 }
 
+// Failover across keys: a group's key that is rate limited, out of quota,
+// gone, or missing the model falls through to the next preferred key.
+const RETRYABLE_STATUSES = new Set([401, 402, 403, 404, 408, 429])
+
+function retryableResponse(response) {
+  return RETRYABLE_STATUSES.has(response.status) || response.status >= 500
+}
+
+function keyedRequest(template, key) {
+  const headers = new Headers(template.headers)
+  headers.set("authorization", `Bearer ${key.key}`)
+  return new Request(template, { headers })
+}
+
 async function runModelRequest({ input, init, site, auth }) {
   const apiId = await requestModelId(input, init)
   const npm = protocolFromUrl(input)
   const selected = selectRouteForRequest(auth, apiId, npm)
   if (selected.error) return selected.error
-  const built = modelRequest(input, init, site, selected.key.key, auth)
+  const candidates = Array.isArray(selected.keys) ? selected.keys : []
+  if (!candidates.length) return errorBody(401, "sub2api_model_key_missing", "Sub2API 模型 Key 缺失，请重新登录")
+  const built = modelRequest(input, init, site, candidates[0].key, auth)
   if (built.error) return built.error
-  let request = built.request
+  let template
   try {
-    request = await rewriteModelBody(request, selected.apiId, selected.raw)
-    request = await normalizeResponsesRequest(request)
+    template = await rewriteModelBody(built.request, selected.apiId, selected.raw)
+    template = await normalizeResponsesRequest(template)
   } catch {
     return errorBody(400, "sub2api_model_request_invalid", "模型请求构造失败")
   }
-  try {
-    return await fetch(request)
-  } catch (error) {
-    if (request.signal?.aborted || error?.name === "AbortError") throw error
-    return errorBody(502, "sub2api_model_upstream_error", "请求 Sub2API 模型接口失败")
+  let lastResponse = null, lastError = null
+  for (let i = 0; i < candidates.length; i++) {
+    const request = i === 0 ? template.clone() : keyedRequest(template.clone(), candidates[i])
+    let response
+    try {
+      response = await fetch(request)
+    } catch (error) {
+      if (request.signal?.aborted || error?.name === "AbortError") throw error
+      lastError = errorBody(502, "sub2api_model_upstream_error", "请求 Sub2API 模型接口失败")
+      continue
+    }
+    if (i + 1 < candidates.length && retryableResponse(response)) {
+      let text = null
+      try { text = await response.text() } catch {}
+      lastResponse = text === null ? null : new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers })
+      continue
+    }
+    return response
   }
+  return lastResponse ?? lastError ?? errorBody(502, "sub2api_model_upstream_error", "请求 Sub2API 模型接口失败")
 }
 
 async function discoverModelSources(site, keys, protocol, opts = {}) {
@@ -523,7 +592,7 @@ async function buildModelRoutes(site, keys, protocol, opts = {}) {
   try {
     const sources = await discoverModelSources(site, keys, protocol, opts)
     if (!sources.length) return {}
-    return catalogFromSources(sources, { apiUrl: apiBase(site) }).routes
+    return catalogFromSources(sources, { apiUrl: apiBase(site), groupPreference: opts.groupPreference }).routes
   } catch {
     return {}
   }
@@ -553,7 +622,7 @@ async function authorizeUse(site, auth, protocol, opts) {
   const list = await readKeyList(auth, opts)
   const selected = selectBestKey(list.keys)
   if (!selected) throw new ApiError("no_valid_key", "No usable Sub2API model API key was found; create or enable one on the site and try again.", { reason: "no_valid_key" })
-  const routes = await buildModelRoutes(site, list.keys, protocol, opts)
+  const routes = await buildModelRoutes(site, list.keys, protocol, { ...opts, groupPreference: preferredGroupsOf(list.auth ?? auth) })
   return successResult(list.auth, list.keys, selected, { protocol, routes })
 }
 
@@ -941,7 +1010,7 @@ async function server(input, options = {}, slot = 0) {
           if (nonEmpty(metadata.userAgent)) headers['user-agent'] = metadata.userAgent
           const sources = await discoverModelSources(site, keys, protocol, { signal, headers })
           if (!sources.length) throw new Error("no model source")
-          const catalog = catalogFromSources(sources, { apiUrl: apiBase(site) })
+          const catalog = catalogFromSources(sources, { apiUrl: apiBase(site), groupPreference: preferredGroupsOf(effectiveAuth) })
           if (!catalog.models) throw new Error("no models")
           rememberRoutes(effectiveAuth, catalog.routes)
           return catalog.models
