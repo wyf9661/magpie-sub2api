@@ -1039,6 +1039,8 @@ async function server(input, options = {}, slot = 0) {
           ...(typeof inputs?.userAgent === 'string' ? { userAgent: inputs.userAgent } : {}),
           ...(isObject(inputs?.requestHeaders) ? { requestHeaders: inputs.requestHeaders } : {}),
           ...(typeof inputs?.checkinFormat === 'string' ? { checkinFormat: inputs.checkinFormat } : {}),
+          ...(typeof inputs?.checkinCookie === 'string' && inputs.checkinCookie.trim() ? { checkinCookie: inputs.checkinCookie.trim() } : {}),
+          ...(isObject(inputs?.checkinClaimBody) ? { checkinClaimBody: inputs.checkinClaimBody } : {}),
           ...(isObject(inputs?.checkinStatusQuery) ? { checkinStatusQuery: inputs.checkinStatusQuery } : {}),
           ...(typeof inputs?.usageUnit === 'string' ? { usageUnit: inputs.usageUnit } : {}),
           ...(typeof inputs?.usageStatsPath === 'string' ? { usageStatsPath: normalizeEndpointPath(site, inputs.usageStatsPath) } : {}),

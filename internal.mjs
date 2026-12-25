@@ -89,6 +89,31 @@ function checkinSiteOf(auth, site) {
   const override = meta(auth, 'checkinSite');
   return nonEmpty(override) ? normalizeSite(override) : site;
 }
+// A dedicated check-in site may authenticate with its own session cookie. The
+// cookie is only attached to check-in requests, never to API or model calls.
+function checkinCookieOf(auth) {
+  const value = meta(auth, 'checkinCookie');
+  if (!nonEmpty(value)) return '';
+  const cookie = value.trim();
+  if (!cookie) return '';
+  if (cookie.length > 4096 || !/^[\u0020-\u007e]+$/.test(cookie)) throw new ApiError('invalid_cookie', 'The check-in cookie is invalid.', { reason: 'invalid_cookie' });
+  return cookie;
+}
+function checkinClaimBodyOf(auth) {
+  const value = meta(auth, 'checkinClaimBody');
+  if (value === undefined || value === null) return undefined;
+  if (!isObject(value)) throw new ApiError('invalid_input', 'The check-in claim body is invalid.', { reason: 'invalid_input' });
+  const entries = Object.entries(value);
+  if (!entries.length || entries.length > 16) throw new ApiError('invalid_input', 'The check-in claim body is invalid.', { reason: 'invalid_input' });
+  const body = {};
+  for (const [key, item] of entries) {
+    const primitive = (typeof item === 'string' && item.length <= 200 && !/[\u0000-\u001f\u007f]/.test(item))
+      || (typeof item === 'number' && Number.isFinite(item)) || typeof item === 'boolean';
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || !primitive) throw new ApiError('invalid_input', 'The check-in claim body is invalid.', { reason: 'invalid_input' });
+    body[key] = item;
+  }
+  return body;
+}
 function responseInScope(response, base, prefix) {
   if (!nonEmpty(response.url)) return true;
   try {
@@ -218,6 +243,10 @@ export async function request(site, path, opts = {}) {
   if (opts.token !== undefined && opts.token !== null) {
     if (!nonEmpty(opts.token)) throw new ApiError('invalid_token', 'The access token is invalid.', { reason: 'invalid_token' });
     headers.authorization = `Bearer ${opts.token}`;
+  }
+  if (typeof opts.cookie === 'string' && opts.cookie.length > 0) {
+    if (opts.cookie.length > 4096 || !/^[\u0020-\u007e]+$/.test(opts.cookie)) throw new ApiError('invalid_cookie', 'The check-in cookie is invalid.', { reason: 'invalid_cookie' });
+    headers.cookie = opts.cookie;
   }
   let body;
   const extraHeaders = isObject(opts.headers) ? opts.headers : {};
@@ -395,13 +424,17 @@ function requestAuth(auth, path, opts) {
   const headers = { ...(isObject(metadata.requestHeaders) ? metadata.requestHeaders : {}) };
   if (nonEmpty(metadata.userAgent)) headers['user-agent'] = metadata.userAgent;
   const site = nonEmpty(opts.site) ? opts.site : creds.site;
-  return request(site, path, { token: creds.accessToken, headers, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, allowBare: opts.allowBare, rootRelative: opts.rootRelative });
+  const cookie = nonEmpty(opts.site) ? opts.cookie : undefined;
+  return request(site, path, { token: creds.accessToken, headers, cookie, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, allowBare: opts.allowBare, rootRelative: opts.rootRelative });
 }
 export async function authenticatedRequest(auth, path, opts = {}) {
   safePath(path);
   let current = await ensureSession(auth, opts);
   try { return { data: await requestAuth(current, path, opts), auth: current }; } catch (error) {
     if (!(error instanceof ApiError) || error.status !== 401) throw error;
+    // A 401 on a request that carries the dedicated check-in cookie is the
+    // check-in site rejecting its own session, not the Sub2API session expiring.
+    if (opts.cookie) throw new ApiError('checkin_cookie', 'Check-in site sign-in expired; update the check-in cookie.', { status: 401, reason: 'checkin_cookie' });
     if (opts.noReplay === true) {
       throw new ApiError('session_expired', 'Sign-in expired while changing API keys; sign in again.', { status: 401, reason: 'unauthorized' });
     }
@@ -699,6 +732,14 @@ function configuredCheckinStatus(data, format) {
     return { enabled: true, checked_in_today: status.done, reward_amount: reward,
       reward_min: 0, reward_max: reward ?? 0, current_streak: Number(status.streak) || 0, doneFirst: true };
   }
+  if (format === 'history') {
+    if (data.ok !== true || !Array.isArray(data.records)) return null;
+    const today = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const record = data.records.find((item) => isObject(item) && item.date === today);
+    const reward = record ? creditValue(record.amount) : undefined;
+    return { enabled: true, checked_in_today: Boolean(record), reward_amount: reward,
+      reward_min: 0, reward_max: reward ?? 0, current_streak: 0, doneFirst: true };
+  }
   return null;
 }
 function siteCheckinStatus(data) {
@@ -718,6 +759,9 @@ const expiredSession = (error) => error instanceof ApiError &&
   (error.code === 'session_expired' || error.code === 'credentials' || error.status === 401);
 function checkinFailure(error, phase) {
   const err = error instanceof ApiError ? error : new ApiError('transient', 'Check-in failed.', { reason: 'unknown' });
+  if (err.code === 'checkin_cookie') return { outcome: 'failed', message: 'Check-in site sign-in expired; update the check-in cookie.' };
+  if (err.code === 'invalid_cookie') return { outcome: 'failed', message: 'The check-in cookie is invalid.' };
+  if (err.code === 'invalid_input') return { outcome: 'failed', message: 'The check-in configuration is invalid.' };
   if (expiredSession(err)) return { outcome: 'failed', message: 'Sign-in expired; update the account session.', signIn: 'expired' };
   if (err.code === 'captcha_required' || err.reason === 'captcha') return { outcome: 'captcha', message: 'Check-in requires a captcha, which is not supported here.' };
   if (err.code === 'two_factor_required' || err.reason === 'two_factor') return { outcome: 'failed', message: 'Two-factor authentication is required; update the account session.', signIn: 'expired' };
@@ -780,6 +824,11 @@ function configuredCheckinClaim(data, format) {
     const reward = creditValue(data.amount ?? data.checkin?.amount);
     return reward !== undefined ? { reward } : null;
   }
+  if (format === 'history') {
+    if (data.ok !== true) return null;
+    const reward = creditValue(data.amount);
+    return reward !== undefined ? { reward } : null;
+  }
   return null;
 }
 const PRO_CHECKIN = { path: CHECKIN_STATUS_PATH, rootRelative: false, parseStatus: checkinStatus, parseClaim: claimData };
@@ -819,11 +868,15 @@ export async function checkinOnce(auth, opts = {}) {
   const site = credentials(auth).site;
   const format = meta(auth, 'checkinFormat');
   if (format === 'none') return { outcome: 'inactive', message: 'This site has no daily check-in activity.' };
-  let checkinSite;
-  try { checkinSite = checkinSiteOf(auth, site); } catch (error) { return checkinFailure(error, 'status'); }
+  let checkinSite, cookie = '', claimBody;
+  try {
+    checkinSite = checkinSiteOf(auth, site);
+    cookie = checkinCookieOf(auth);
+    claimBody = checkinClaimBodyOf(auth);
+  } catch (error) { return checkinFailure(error, 'status'); }
   let sources;
   try {
-    if (['panel', 'redeem', 'signin', 'custom', 'claim', 'perks'].includes(format)) {
+    if (['panel', 'redeem', 'signin', 'custom', 'claim', 'perks', 'history'].includes(format)) {
       const statusPath = configuredEndpoint(auth, checkinSite, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
       const claimPath = configuredEndpoint(auth, checkinSite, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
       let query = meta(auth, 'checkinStatusQuery');
@@ -847,7 +900,8 @@ export async function checkinOnce(auth, opts = {}) {
       };
     }
   } catch (error) { return checkinFailure(error, 'status'); }
-  const signal = withBudget(opts.signal, CHECKIN_BUDGET), scoped = { ...opts, signal, allowBare: true, site: checkinSite };
+  const signal = withBudget(opts.signal, CHECKIN_BUDGET);
+  const scoped = { ...opts, signal, allowBare: true, site: checkinSite, ...(cookie ? { cookie } : {}) };
   const read = await readCheckinStatus(auth, scoped, sources);
   if (read.failure) return read.failure;
   const { source, status } = read, current = read.auth;
@@ -855,7 +909,7 @@ export async function checkinOnce(auth, opts = {}) {
   if (status.enabled !== true) return { outcome: 'ineligible', message: 'Daily check-in is disabled for this account.' };
   if (status.checked_in_today === true) return doneFromStatus(status);
   let response;
-  try { response = await authenticatedRequest(current, sources.claim.path, { ...scoped, rootRelative: sources.claim.rootRelative, method: 'POST', body: undefined }); } catch (error) {
+  try { response = await authenticatedRequest(current, sources.claim.path, { ...scoped, rootRelative: sources.claim.rootRelative, method: 'POST', body: claimBody }); } catch (error) {
     if (error instanceof ApiError && error.status === 409 && error.serverCode === 409 && error.reason === 'already_done') {
       return { outcome: 'done', message: 'Already checked in today.' };
     }

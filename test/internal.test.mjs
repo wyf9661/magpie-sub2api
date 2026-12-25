@@ -606,6 +606,101 @@ test('invalid checkinSite fails closed without any request', async () => {
   assert.equal(q.calls.length, 0);
 });
 
+test('history check-in format reads the ledger and posts the claim body with the check-in cookie', async () => {
+  const CHECKIN = 'https://checkin.example.test';
+  const today = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const meta = {
+    checkinSite: CHECKIN, checkinFormat: 'history', checkinCookie: 'sid=synthetic-cookie',
+    checkinStatusPath: '/api/history', checkinClaimPath: '/api/checkin', checkinClaimBody: { mode: 'normal' }
+  };
+  let q = queue(
+    envelope({ ok: true, records: [{ date: '2026-01-01', amount: 10, lucky: false }] }),
+    envelope({ ok: true, amount: 10 })
+  );
+  let result = await checkinOnce(nestedAuth(meta), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'claimed');
+  assert.equal(result.credit, 10);
+  assert.deepEqual(q.calls.map((call) => `${call.init.method ?? 'GET'} ${call.url}`), [
+    `GET ${CHECKIN}/api/history`,
+    `POST ${CHECKIN}/api/checkin`
+  ]);
+  assert.equal(q.calls[0].init.headers.cookie, 'sid=synthetic-cookie');
+  assert.equal(q.calls[1].init.headers.cookie, 'sid=synthetic-cookie');
+  assert.equal(q.calls[1].init.body, '{"mode":"normal"}');
+
+  // 2026-12-25T16:30Z is 2026-12-26 00:30 in UTC+8: the ledger date must use the UTC+8 day.
+  const realNow = Date.now;
+  try {
+    Date.now = () => Date.parse('2026-12-25T16:30:00Z');
+    const laterAuth = nestedAuth({ ...meta, expiresAt: Date.parse('2026-12-26T02:00:00Z') });
+    q = queue(envelope({ ok: true, records: [{ date: '2026-12-26', amount: 10, lucky: false }] }));
+    result = await checkinOnce(laterAuth, { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'done');
+    assert.equal(result.credit, 10);
+    assert.equal(q.calls.length, 1);
+
+    q = queue(
+      envelope({ ok: true, records: [{ date: '2026-12-25', amount: 10, lucky: false }] }),
+      envelope({ ok: true, amount: 10 })
+    );
+    result = await checkinOnce(laterAuth, { fetchImpl: q.fetchImpl });
+    assert.equal(result.outcome, 'claimed');
+    assert.equal(q.calls.length, 2);
+  } finally { Date.now = realNow; }
+
+  q = queue(envelope({ ok: true, records: [{ date: today, amount: '10' }] }));
+  result = await checkinOnce(nestedAuth(meta), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'done');
+  assert.equal(result.credit, undefined);
+
+  q = queue(envelope({ ok: false, error: '未登录' }));
+  result = await checkinOnce(nestedAuth(meta), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.match(result.message, /malformed/);
+});
+
+test('checkinCookie is only sent on check-in requests and expired cookies are reported', async () => {
+  const q = queue(envelope({ balance: 3, username: 'synthetic-user', email: EMAIL }));
+  const result = await usageOnce(nestedAuth({ checkinCookie: 'sid=synthetic-cookie' }), { fetchImpl: q.fetchImpl });
+  assert.equal(result.balance, '$3.00');
+  assert.equal(Object.hasOwn(q.calls[0].init.headers, 'cookie'), false);
+
+  const leaked = queue(envelope({ balance: 3, username: 'synthetic-user', email: EMAIL }));
+  await usageOnce(nestedAuth(), { fetchImpl: leaked.fetchImpl, cookie: 'sid=synthetic-cookie' });
+  assert.equal(Object.hasOwn(leaked.calls[0].init.headers, 'cookie'), false);
+
+  const expired = queue(rejection(401, { ok: false, error: '未登录' }));
+  const failed = await checkinOnce(nestedAuth({
+    checkinSite: 'https://checkin.example.test', checkinFormat: 'history', checkinCookie: 'sid=synthetic-cookie',
+    checkinStatusPath: '/api/history', checkinClaimPath: '/api/checkin'
+  }), { fetchImpl: expired.fetchImpl });
+  assert.equal(failed.outcome, 'failed');
+  assert.match(failed.message, /check-in cookie/);
+  assert.equal(failed.signIn, undefined);
+  assert.equal(expired.calls.length, 1);
+  assert.equal(expired.calls[0].url, 'https://checkin.example.test/api/history');
+
+  const badCookie = queue();
+  const rejected = await checkinOnce(nestedAuth({
+    checkinSite: 'https://checkin.example.test', checkinFormat: 'history', checkinCookie: 'sid=bad\r\ncookie',
+    checkinStatusPath: '/api/history', checkinClaimPath: '/api/checkin'
+  }), { fetchImpl: badCookie.fetchImpl });
+  assert.equal(rejected.outcome, 'failed');
+  assert.match(rejected.message, /cookie is invalid/);
+  assert.equal(badCookie.calls.length, 0);
+
+  const apiExpired = queue();
+  const sessionExpired = await checkinOnce(nestedAuth({
+    checkinSite: 'https://checkin.example.test', checkinFormat: 'history', checkinCookie: 'sid=synthetic-cookie',
+    checkinStatusPath: '/api/history', checkinClaimPath: '/api/checkin',
+    expiresAt: PAST, refreshToken: undefined, password: undefined
+  }), { fetchImpl: apiExpired.fetchImpl });
+  assert.equal(sessionExpired.outcome, 'failed');
+  assert.equal(sessionExpired.signIn, 'expired');
+  assert.match(sessionExpired.message, /update the account session/);
+  assert.equal(apiExpired.calls.length, 0);
+});
+
 test('default check-in paths and 401 renewal follow checkinSite without moving the API origin', async () => {
   const CHECKIN = 'https://checkin.example.test';
   const q = queue(

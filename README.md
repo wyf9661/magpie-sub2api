@@ -45,10 +45,12 @@ magpie plugin login sub2api 2   # 访问令牌 AT + refresh token（本项目新
 
 - `usagePath` / `usageUrl`：余额查询路径，默认 `/api/v1/auth/me`。
 - `checkinSite`：可选的独立签到站点根地址（如 `https://checkin.example.com`），与 API 站点同校验（HTTPS、无 userinfo/query/hash）；设置后签到状态、领取及它们的 `checkinStatusPath`/`checkinClaimPath` 只走该地址，留空默认与 API 站点同源。
+- `checkinCookie`：可选的签到站点会话 Cookie；去掉首尾空白后作为 `Cookie:` 头发送（≤4096 字符、仅可打印 ASCII；控制字符或非 ASCII 直接判无效、不发请求）；只随签到请求（状态/领取/复核）发送，不会出现在余额、密钥或模型请求上。独立签到站用自己的会话（如 LinuxDo 登录）时需要它；Cookie 失效时签到返回「check-in site sign-in expired」。
+- `checkinClaimBody`：可选的签到领取 POST 的 JSON 请求体（浅层对象，1–16 个键，键 `^[A-Za-z][A-Za-z0-9_]{0,63}$`，值为字符串（≤200 字符、无控制字符）/有限数字/布尔）；默认不发送请求体。
 - `checkinStatusPath` / `checkinStatusUrl`：签到状态路径，默认 `/api/v1/redeem/checkin/status`。
 - `checkinClaimPath` / `checkinClaimUrl`：签到领取路径，默认 `/api/v1/redeem/checkin`。
 - `usageStatsPath` / `usageStatsUrl`：可选的累计/今日用量统计路径；读取 `total_actual_cost`、`today_actual_cost`、`today_requests`、`today_tokens`。
-- `checkinFormat`：迁移站点可设为 `panel`、`redeem`、`signin`、`custom`、`claim` 或 `perks`，分别解析对应站点的状态/领取响应；`none` 表示站点没有签到。
+- `checkinFormat`：迁移站点可设为 `panel`、`redeem`、`signin`、`custom`、`claim`、`perks` 或 `history`，分别解析对应站点的状态/领取响应；`history` 解析 `{ok, records:[{date, amount}]}` 台账（今日有记录即已签，按 UTC+8 日期判断），领取读 `{ok, amount}`；`none` 表示站点没有签到。
 - `preferredGroups`：可选，分组名或分组 ID 的数组（字符串或数字均可，如 `["公益", "稳定"]`、`[14, 8]`）；同名模型在多个分组都可用时按此顺序优先选 Key，未列出的分组排在后面。
 
 除 `checkinSite` 外，所有自定义路径都必须解析为与对应站点（默认 API 站点，签到路径为 `checkinSite`）同源、根相对的路径；拒绝跨域 URL、userinfo、query、fragment、
