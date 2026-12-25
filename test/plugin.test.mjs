@@ -1142,6 +1142,48 @@ test('same() keeps direct keys, same-label keys and panel users distinct at one 
   assert.equal(same(direct('key-a', 'x'), { ...direct('key-a', 'x'), metadata: { ...direct('key-a', 'x').metadata, site: 'https://other.example.test' } }), false);
 });
 
+test('authAliasMatches compares immutable site identity and ignores rotated session tokens', async () => {
+  const base = {
+    type: 'api', key: 'model-key',
+    metadata: {
+      site: SITE, providerId: ID, userId: 7, loginEmail: 'seven@example.test',
+      email: `seven@example.test · ${SITE}`, accessToken: 'access-one', refreshToken: 'refresh-one',
+    },
+  };
+  const rotated = {
+    type: 'api', key: 'model-key',
+    metadata: { ...base.metadata, accessToken: 'access-two', refreshToken: 'refresh-two', expiresAt: Date.now() + 3_600_000 },
+  };
+  assert.equal(pluginInternals.authAliasMatches(base, rotated), true);
+  assert.equal(pluginInternals.authAliasMatches(base, {
+    ...base, metadata: { ...base.metadata, userId: 8, loginEmail: 'eight@example.test' },
+  }), false);
+  assert.equal(pluginInternals.authAliasMatches(base, {
+    ...base, metadata: { ...base.metadata, site: 'https://other.example.test' },
+  }), false);
+  const legacyEmail = {
+    type: 'api', key: 'model-key',
+    metadata: { site: SITE, loginEmail: 'Seven@Example.Test', accessToken: 'old-access' },
+  };
+  const rotatedEmail = {
+    type: 'api', key: 'model-key',
+    metadata: { site: SITE, email: `seven@example.test · ${SITE}`, accessToken: 'new-access' },
+  };
+  assert.equal(pluginInternals.authAliasMatches(legacyEmail, rotatedEmail), true);
+  const direct = (key) => ({
+    type: 'api', key,
+    metadata: { site: SITE, authMode: 'api-key', directKeyDigest: createHash('sha256').update(key).digest('hex') },
+  });
+  assert.equal(pluginInternals.authAliasMatches(direct('key-one'), direct('key-one')), true);
+  assert.equal(pluginInternals.authAliasMatches(direct('key-one'), direct('key-two')), false);
+  const cookieOnly = { type: 'api', key: 'k', metadata: { site: SITE, checkinCookie: 'sid=one', accessToken: 'a' } };
+  const cookieOther = { type: 'api', key: 'k', metadata: { site: SITE, checkinCookie: 'sid=two', accessToken: 'b' } };
+  assert.equal(pluginInternals.authAliasMatches(cookieOnly, cookieOther), false);
+  const siteAsEmail = { type: 'api', key: 'k', metadata: { site: SITE, loginEmail: SITE, accessToken: 'a' } };
+  const siteAsEmailOther = { type: 'api', key: 'k', metadata: { site: SITE, loginEmail: SITE, accessToken: 'b' } };
+  assert.equal(pluginInternals.authAliasMatches(siteAsEmail, siteAsEmailOther), false);
+});
+
 test('per-account route caches stay isolated for two users of one site', async () => {
   const { value } = await hooks();
   const panel = (id, key, email) => ({ type: 'api', key, metadata: {

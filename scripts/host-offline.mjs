@@ -54,14 +54,21 @@ const users = {
   'local@example.test': { id: 1, password: 'pw-local' },
   'second@example.test': { id: 2, password: 'pw-second' },
   'third@example.test': { id: 3, password: 'pw-third' },
+  'race@example.test': { id: 4, password: 'race-pw-offline' },
 }
-const tokens = new Map([['test-current', 'local@example.test'], ['test-extra', 'third@example.test']])
+const tokens = new Map([['test-current', 'local@example.test'], ['test-extra', 'third@example.test'], ['race-old-access', 'race@example.test']])
 const panelKeys = new Map([
   ['local@example.test', modelKeys],
   ['second@example.test', [{ id: 21, key: 'panel-two-key', status: 'active', quota: 0, quota_used: 0,
     group: { id: 2, name: 'Group 2', platform: 'openai' } }]],
   ['third@example.test', modelKeys],
+  ['race@example.test', [{ id: 41, key: 'race-model-key', status: 'active', quota: 0, quota_used: 0,
+    group: { id: 1, name: 'Group 1', platform: 'openai' } }]],
 ])
+let raceRefreshCalls = 0, raceRefreshUsed = false, raceKeysCalls = 0
+let raceKeysStartedResolve, raceKeysContinue
+const raceKeysStarted = new Promise(resolve => raceKeysStartedResolve = resolve)
+const raceKeysGate = new Promise(resolve => raceKeysContinue = resolve)
 const bytes = 'data: {"delta":"offline"}\n\n'
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname
@@ -81,13 +88,32 @@ const server = createServer(async (req, res) => {
     return json({ access_token: token, refresh_token: `refresh-${local}`, expires_in: 3600,
       user: { id: user.id, email: body.email, username: local } })
   }
+  if (path.endsWith('/auth/refresh') && req.method === 'POST') {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+    raceRefreshCalls++
+    if (body.refresh_token === 'race-r1' && !raceRefreshUsed) {
+      raceRefreshUsed = true
+      tokens.set('race-new-access', 'race@example.test')
+      return json({ access_token: 'race-new-access', refresh_token: 'race-r2', expires_in: 3600, token_type: 'Bearer' })
+    }
+    res.statusCode = 401
+    res.setHeader('content-type', 'application/json')
+    return res.end(JSON.stringify({ code: 401, message: 'INVALID_REFRESH_TOKEN' }))
+  }
   if (path.endsWith('/auth/me')) {
     const email = emailOf() || 'local@example.test'
     return json({ id: users[email]?.id ?? 1, email, balance: 5 })
   }
   if (path.endsWith('/checkin/status')) return json({ enabled: true, checked_in_today: true, reward_min: 0, reward_max: 1 })
   if (path.endsWith('/keys')) {
-    const items = panelKeys.get(emailOf() || 'local@example.test') ?? modelKeys
+    const email = emailOf() || 'local@example.test'
+    if (email === 'race@example.test') {
+      raceKeysCalls++
+      if (raceKeysCalls === 1) { raceKeysStartedResolve(); await raceKeysGate }
+    }
+    const items = panelKeys.get(email) ?? modelKeys
     return json({ items, total: items.length, pages: 1, page: 1, page_size: 100 })
   }
   if (path.endsWith('/models')) {
@@ -372,12 +398,68 @@ try {
   assert.ok(migratedAuth.sub2api)
   assert.ok(migratedAuth[migratedCopy])
   assert.deepEqual(migratedAuth['sub2api-rival'], migrateDoc['sub2api-rival'])
+  migratedAuth[migratedCopy].metadata.accessToken = 'rotated-access'
+  migratedAuth[migratedCopy].metadata.refreshToken = 'rotated-refresh'
+  migratedAuth[migratedCopy].metadata.expiresAt = Date.now() + 3_600_000
+  await writeFile(migrateAuthPath, JSON.stringify(migratedAuth))
   const migratedReload = await rpcHost({ directory: migrateDir, authPath: migrateAuthPath })
   assert.deepEqual(migratedReload.ids, ['sub2api', 'sub2api-add'])
   const usableAgain = await migratedReload.rpc('apiKey', { provider: 'sub2api', method: 1, inputs: atInput('test-extra') })
   assert.equal(usableAgain.ok, true)
   assert.equal(usableAgain.account, migratedCopy)
-  console.log('Rival migration: source kept, canonical alias usable, same/another logins and fresh host verified')
+
+  // Signing out the canonical copy must not let the retained rival source
+  // resurrect the account on a fresh host load, and signing out the whole
+  // provider must not promote the source to a provider of its own.
+  await migratedReload.rpc('signOut', { provider: 'sub2api', account: migratedCopy })
+  let afterSignOut = JSON.parse(await readFile(migrateAuthPath, 'utf8'))
+  assert.equal(afterSignOut[migratedCopy], undefined)
+  assert.ok(afterSignOut['sub2api-rival'])
+  const signOutReload = await rpcHost({ directory: migrateDir, authPath: migrateAuthPath })
+  afterSignOut = JSON.parse(await readFile(migrateAuthPath, 'utf8'))
+  assert.equal(afterSignOut[migratedCopy], undefined)
+  assert.deepEqual(afterSignOut['sub2api-rival'], migrateDoc['sub2api-rival'])
+  assert.equal(signOutReload.ids.includes('sub2api-rival'), false)
+  await signOutReload.rpc('signOut', { provider: 'sub2api', account: 'sub2api' })
+  const emptyReload = await rpcHost({ directory: migrateDir, authPath: migrateAuthPath })
+  const finalMigrate = JSON.parse(await readFile(migrateAuthPath, 'utf8'))
+  assert.deepEqual(Object.keys(finalMigrate), ['sub2api-rival'])
+  assert.equal(emptyReload.ids.includes('sub2api-rival'), false)
+  console.log('Rival migration: source kept, canonical alias usable after rotation, fresh host verified, sign-out does not resurrect')
+
+  // Refresh rotation is persisted before /api/v1/keys completes; a concurrent
+  // same-account usage hook uses the new access token instead of spending the
+  // single-use refresh token again.
+  const raceDir = join(directory, 'refresh-race')
+  const raceAuthPath = join(raceDir, 'plugin-auth.json')
+  await mkdir(raceDir, { recursive: true })
+  const raceAuth = { sub2api: { type: 'api', key: 'race-model-key', metadata: {
+    site, providerId: 'sub2api', protocol: 'responses', email: 'race@example.test', loginEmail: 'race@example.test', userId: 4,
+    accessToken: 'race-old-access', refreshToken: 'race-r1', expiresAt: Date.now() - 1000,
+    apiKeyId: 41, apiKeys: [{ id: 41, key: 'race-model-key', usable: true, unlimited: true, remaining: 0, active: true,
+      platform: 'openai', groupId: 1, groupName: 'Group 1' }],
+  } } }
+  await writeFile(raceAuthPath, JSON.stringify(raceAuth))
+  const raceHost = await rpcHost({ directory: raceDir, authPath: raceAuthPath })
+  const raceProviders = raceHost.rpc('providers', { refresh: ['sub2api'] })
+  await raceKeysStarted
+  let raceStored = JSON.parse(await readFile(raceAuthPath, 'utf8'))
+  assert.equal(raceStored.sub2api.metadata.accessToken, 'race-new-access')
+  assert.equal(raceStored.sub2api.metadata.refreshToken, 'race-r2')
+  // A second host sharing the same auth file asks for usage while the first
+  // host's key list request is still in flight.
+  const raceUsageHost = await rpcHost({ directory: raceDir, authPath: raceAuthPath })
+  const raceUsage = await raceUsageHost.rpc('usage', { provider: 'sub2api', account: 'sub2api' })
+  assert.equal(raceUsage.balance, '$5.00')
+  assert.equal(raceUsage.signIn, '')
+  assert.equal(raceRefreshCalls, 1)
+  raceKeysContinue()
+  await raceProviders
+  assert.equal(raceRefreshCalls, 1)
+  raceStored = JSON.parse(await readFile(raceAuthPath, 'utf8'))
+  assert.equal(raceStored.sub2api.metadata.accessToken, 'race-new-access')
+  assert.equal(raceStored.sub2api.metadata.refreshToken, 'race-r2')
+  console.log('Refresh race: token rotation persisted before key list completes; concurrent usage uses new token')
   assert.equal((await readdir(directory)).filter(name => name.endsWith('.lock')).length, 0)
 } finally {
   for (const child of children) child.stdin.end()

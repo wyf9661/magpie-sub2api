@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import {
   ApiError, ID, MAX_SAVED_KEYS, apiBase, authenticatedRequest, checkinOnce, login, meta,
@@ -19,6 +19,7 @@ const SITE_NAME_PROMPT = {
   },
 }
 const MARKER = "@sub2api:"
+const MIGRATION_JOURNAL = "sub2api-migrations.json"
 const OPERATION_OPTIONS = [{ label: "读取现有 Key（只读）", value: "read" }]
 const PROTOCOL_OPTIONS = [
   { label: "自动（按站点分组）", value: "auto" },
@@ -276,33 +277,47 @@ async function saveRotatedCredentials(auth, source, save) {
 }
 
 async function runPanelSync(auth, opts) {
-  let rotated = null, list
+  let rotated = null, rotatedBase = null, rotatedSaved = false, list
+  const persistRotation = async (updated, base) => {
+    rotated = updated
+    rotatedBase = base ?? auth
+    let saved
+    try { saved = await opts.save?.(updated, base) } catch { saved = false }
+    rotatedSaved = saved !== false
+  }
   try {
     list = await readKeyList(auth, {
       ...opts,
-      save: async (updated) => { rotated = updated },
+      // Persist token rotation inside the account lock before the key list
+      // request starts. The lock is released before /api/v1/keys completes, so
+      // deferring the write would let a concurrent same-account hook spend the
+      // stale refresh token and mark a valid sign-in expired.
+      save: persistRotation,
     })
   } catch (error) {
-    if (rotated) { try { await opts.save?.(rotated, auth) } catch {} }
+    if (rotated && !rotatedSaved) { try { await opts.save?.(rotated, rotatedBase) } catch {} }
     throw error
   }
+  const baseAuth = list.auth ?? rotated ?? auth
   const keys = Array.isArray(list.keys) ? list.keys : []
   const partial = list.valid !== true || keys.some((key) => !key.usable && !explicitlyUnusable(key))
   if (partial) {
     // Invalid IDs, duplicate IDs, a masked row or any unreadable usable row: the
     // list is not proof of what the account has, so only rotate credentials.
-    const kept = list.auth ?? rotated ?? auth
-    if (rotated || authSyncChanged(auth, kept)) { try { await opts.save?.(kept, auth) } catch {} }
+    const kept = baseAuth
+    if (authSyncChanged(baseAuth, kept) || (rotated && !rotatedSaved)) {
+      try { await opts.save?.(kept, rotated && !rotatedSaved ? rotatedBase : baseAuth) } catch {}
+    }
     return { keys: savedApiKeys(kept), auth: kept, authoritative: false }
   }
   const usable = keys.filter((key) => key.usable)
   const selected = selectSyncedKey(usable, auth)
   const effective = cappedKeys(usable, selected?.id)
   const invalidateRoutes = routeKeySignature(savedApiKeys(auth)) !== routeKeySignature(effective)
-  const updated = syncedAuth(list.auth ?? auth, effective, selected, invalidateRoutes)
+  const updated = syncedAuth(baseAuth, effective, selected, invalidateRoutes)
   if (invalidateRoutes) routeCache.delete(accountFingerprint(auth))
-  if (authSyncChanged(auth, updated) || rotated) {
-    try { await opts.save?.(updated, auth) } catch {}
+  if (authSyncChanged(baseAuth, updated) || (rotated && !rotatedSaved)) {
+    try { await opts.save?.(updated, rotated && !rotatedSaved ? rotatedBase : baseAuth) } catch {}
   }
   return { keys: effective, auth: updated, authoritative: true, selected }
 }
@@ -824,9 +839,11 @@ function clonePlainObject(value) {
 
 // Site-wide non-secret policy a new account of an existing site inherits.
 // Credentials, cookies and per-account key material are deliberately absent.
-function siteSharedPolicyFromRecords(records, site) {
+function siteSharedPolicyFromRecords(records, site, providerId) {
   const policy = {}
-  const list = Array.isArray(records) ? records : []
+  const all = Array.isArray(records) ? records : []
+  const canonical = providerId ? all.filter((item) => isCanonicalRecord(item, providerId)) : []
+  const list = canonical.length ? canonical : all
   const pick = (fields, accept = value => value !== undefined && value !== null && !(typeof value === "string" && value.length === 0)) => {
     for (const { record } of list) {
       for (const field of fields) {
@@ -995,6 +1012,82 @@ async function registryDocument(directory, name) {
   throw new ApiError('invalid_registry', `Cannot read ${name} safely.`)
 }
 
+async function readMigrationJournal(directory) {
+  const empty = { version: 1, sources: {} }
+  if (!nonEmpty(directory)) return empty
+  let raw
+  try { raw = await readFile(join(directory, MIGRATION_JOURNAL), 'utf8') }
+  catch (error) {
+    if (error?.code === 'ENOENT') return empty
+    throw new ApiError('invalid_registry', `Cannot read ${MIGRATION_JOURNAL} safely.`)
+  }
+  let doc
+  try { doc = JSON.parse(raw) } catch { throw new ApiError('invalid_registry', `Cannot read ${MIGRATION_JOURNAL} safely.`) }
+  if (!isObject(doc) || !isObject(doc.sources)) {
+    throw new ApiError('invalid_registry', `Cannot read ${MIGRATION_JOURNAL} safely.`)
+  }
+  return { version: 1, sources: doc.sources }
+}
+
+// The journal is a nonsecret sidecar: it records which rival-prefix source
+// was migrated to which canonical account and its immutable identity, never
+// tokens, passwords or cookies. Writes merge under a short file lock and use
+// an atomic rename so concurrent hosts do not lose entries.
+async function updateMigrationJournal(directory, sourceKey, entry) {
+  if (!nonEmpty(directory) || !nonEmpty(sourceKey) || !isObject(entry)) return
+  const lockPath = join(directory, `${MIGRATION_JOURNAL}.lock`)
+  const deadline = Date.now() + 2000
+  for (;;) {
+    let handle
+    try {
+      handle = await open(lockPath, 'wx')
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+      try {
+        const info = await stat(lockPath)
+        if (Date.now() - info.mtimeMs > 10_000) { await unlink(lockPath); continue }
+      } catch {}
+      if (Date.now() > deadline) throw new ApiError('migration_lock', 'Cannot update the migration journal safely.')
+      await new Promise(resolve => setTimeout(resolve, 25))
+      continue
+    }
+    try {
+      try { await handle.writeFile(String(process.pid)) } finally { await handle.close() }
+      const journal = await readMigrationJournal(directory)
+      journal.sources[sourceKey] = entry
+      const temp = join(directory, `${MIGRATION_JOURNAL}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`)
+      try {
+        await writeFile(temp, JSON.stringify(journal, null, 2))
+        await rename(temp, join(directory, MIGRATION_JOURNAL))
+      } catch (error) {
+        try { await unlink(temp) } catch {}
+        throw error
+      }
+    } finally {
+      try { await unlink(lockPath) } catch {}
+    }
+    return
+  }
+}
+
+function isMigratedSourceEntry(key, record, journalEntry) {
+  if (!isObject(journalEntry)) return false
+  const providerId = journalEntry.providerId
+  if (typeof providerId !== "string" || !PROVIDER_RE.test(providerId) ||
+      (providerId !== ID && !providerId.startsWith(`${ID}-`))) return false
+  if (String(key).split("#", 1)[0] === providerId) return false
+  if (typeof journalEntry.targetKey !== "string" ||
+      (journalEntry.targetKey !== providerId && !journalEntry.targetKey.startsWith(`${providerId}#`))) return false
+  return identityMatches(record, journalEntry.identity)
+}
+
+function isCanonicalRecord(item, providerId) {
+  const declared = meta(item.record, "providerId")
+  return nonEmpty(declared)
+    ? declared === providerId
+    : String(item.key).split("#", 1)[0] === providerId
+}
+
 function registryIds(records, consume) {
   if (!Array.isArray(records) && !isObject(records)) throw new ApiError('invalid_registry', 'Invalid provider registry.')
   for (const [mapKey, item] of Object.entries(records)) {
@@ -1023,28 +1116,61 @@ function authSite(record) {
   try { return normalizeSite(value) } catch { return "" }
 }
 
+function normalizedLoginEmail(auth) {
+  const raw = loginEmailOf(auth)
+  const email = typeof raw === "string" ? raw.trim().toLowerCase() : ""
+  if (!email || email.length > 320 || !email.includes("@")) return ""
+  const site = authSite(auth)
+  if (site && email === site.toLowerCase()) return ""
+  return email
+}
+
+function isDirectAuth(auth) {
+  return meta(auth, "authMode") === "api-key" || nonEmpty(meta(auth, "directKeyDigest"))
+}
+
+function directKeyDigestOf(auth) {
+  return meta(auth, "directKeyDigest") || secretDigest(auth?.key)
+}
+
+// Identity is the immutable panel or direct-key identity of an account at a
+// site. Rotating tokens, cookies or passwords never changes it.
+function authIdentityOf(auth) {
+  const site = authSite(auth)
+  if (!site) return null
+  if (isDirectAuth(auth)) {
+    const digest = directKeyDigestOf(auth)
+    return digest ? { kind: "direct", site, digest } : null
+  }
+  const rawUid = meta(auth, "userId")
+  const userId = rawUid !== undefined && rawUid !== null && String(rawUid) !== "" ? String(rawUid) : ""
+  const email = normalizedLoginEmail(auth)
+  if (!userId && !email) return null
+  return { kind: "panel", site, ...(userId ? { userId } : {}), ...(email ? { email } : {}) }
+}
+
+function sameAuthIdentity(a, b) {
+  const left = authIdentityOf(a), right = authIdentityOf(b)
+  if (!left || !right || left.kind !== right.kind || left.site !== right.site) return false
+  if (left.kind === "direct") return left.digest === right.digest
+  if (left.userId && right.userId) return left.userId === right.userId
+  return Boolean(left.email && right.email && left.email === right.email)
+}
+
+function identityMatches(record, stored) {
+  if (!isObject(stored)) return false
+  const current = authIdentityOf(record)
+  if (!current || current.kind !== stored.kind || current.site !== stored.site) return false
+  if (current.kind === "direct") return Boolean(stored.digest) && current.digest === String(stored.digest)
+  if (current.userId && stored.userId) return current.userId === String(stored.userId)
+  return Boolean(current.email && stored.email && current.email === String(stored.email).trim().toLowerCase())
+}
+
 // A migrated source may be treated as an alias only when a canonical copy has
-// the same identity, site and session credentials. A stale or different
-// source is not an alias.
+// the same immutable identity and site. Session credentials rotate normally
+// and are never part of the alias identity.
 function authAliasMatches(a, b) {
-  const site = authSite(a)
-  if (!site || site !== authSite(b)) return false
-  if (sessionState(a) !== sessionState(b)) return false
-  const directA = meta(a, "authMode") === "api-key" || nonEmpty(meta(a, "directKeyDigest"))
-  const directB = meta(b, "authMode") === "api-key" || nonEmpty(meta(b, "directKeyDigest"))
-  if (directA !== directB) return false
-  if (directA) {
-    const digestA = meta(a, "directKeyDigest") || secretDigest(a?.key)
-    const digestB = meta(b, "directKeyDigest") || secretDigest(b?.key)
-    return Boolean(digestA && digestB && digestA === digestB)
-  }
-  const uidA = meta(a, "userId"), uidB = meta(b, "userId")
-  if (uidA !== undefined && uidA !== null && uidB !== undefined && uidB !== null) {
-    return String(uidA) === String(uidB)
-  }
-  const emailA = String(meta(a, "loginEmail") || meta(a, "email") || "").trim().toLowerCase()
-  const emailB = String(meta(b, "loginEmail") || meta(b, "email") || "").trim().toLowerCase()
-  return Boolean(emailA && emailB && emailA === emailB)
+  return sameAuthIdentity(a, b)
 }
 
 function hasEquivalentCanonicalCopy(entry, item, providerId) {
@@ -1084,8 +1210,9 @@ function preferredProviderId(group) {
     ...group.records.map(({ record }) => meta(record, "providerId")),
     ...group.records.map(({ key }) => String(key).split("#", 1)[0]),
   ]
-  return candidates.find((value) => typeof value === "string" && PROVIDER_RE.test(value) &&
+  const valid = candidates.filter((value) => typeof value === "string" && PROVIDER_RE.test(value) &&
     value !== `${ID}-add` && (value === ID || value.startsWith(`${ID}-`)))
+  return valid.find((value) => value === ID) ?? valid[0]
 }
 
 function nextSiteProviderId(used) {
@@ -1105,12 +1232,15 @@ function siteRegistryForHost(input) {
 }
 
 async function siteRegistry(directory) {
-  const [all, plugins, config] = await Promise.all(['plugin-auth.json', 'plugin-providers.json', 'providers.json']
-    .map(name => registryDocument(directory, name)))
+  const [all, plugins, config, journal] = await Promise.all([
+    ...['plugin-auth.json', 'plugin-providers.json', 'providers.json'].map(name => registryDocument(directory, name)),
+    readMigrationJournal(directory),
+  ])
   const { foreign, listed } = externalProviderIds(plugins, config)
   const groups = new Map()
   const claimed = new Set()
   const extra = new Set()
+  const hidden = new Set()
   for (const [key, record] of Object.entries(all)) {
     const site = authSite(record)
     const keyProvider = String(key).split('#', 1)[0]
@@ -1123,6 +1253,15 @@ async function siteRegistry(directory) {
       extra.add(keyProvider)
       continue
     }
+    // A migrated rival source stays in plugin-auth.json (the host has no
+    // conditional delete or rename) but is hidden from grouping once the
+    // journal records its migration. Signing out the canonical copy therefore
+    // cannot resurrect it or promote it to a provider of its own.
+    if (isMigratedSourceEntry(key, record, journal.sources[key])) {
+      hidden.add(keyProvider)
+      if (nonEmpty(declared)) hidden.add(declared)
+      continue
+    }
     if (keyProvider === ID || keyProvider.startsWith(`${ID}-`)) claimed.add(keyProvider)
     if (nonEmpty(declared) && (declared === ID || declared.startsWith(`${ID}-`))) claimed.add(declared)
     const group = groups.get(site) ?? { site, records: [] }
@@ -1132,6 +1271,7 @@ async function siteRegistry(directory) {
   // An id our saved accounts already use is ours even when providers.json or
   // a route group names it before plugin-providers.json lists it.
   const used = new Set([...foreign, ...extra])
+  for (const id of hidden) if (!claimed.has(id)) used.add(id)
   for (const id of listed) if (!claimed.has(id)) used.add(id)
   const ordered = [...groups.values()].sort((a, b) => {
     const aa = a.records.some((item) => item.key === ID) ? 0 : 1
@@ -1167,9 +1307,14 @@ async function siteRegistry(directory) {
   if (entries.length < MAX_SITE_SLOTS) {
     const preferred = !entries.length && !used.has(ID) ? ID : `${ID}-add`
     const providerId = used.has(preferred) ? nextSiteProviderId(used) : preferred
-    if (providerId) entries.push({ providerId, site: '', records: [], isAddSite: true })
+    if (providerId) {
+      entries.push({ providerId, site: '', records: [], isAddSite: true })
+      used.add(providerId)
+    }
   }
-  return entries.map(entry => ({ ...entry, all: fixed }))
+  const result = entries.map(entry => ({ ...entry, all: fixed }))
+  Object.defineProperty(result, 'used', { value: new Set(used), enumerable: false })
+  return result
 }
 
 async function siteAtSlot(directory, slot) {
@@ -1187,45 +1332,80 @@ async function siteAtSlot(directory, slot) {
 // renewal lock is idempotent and readback-verified; the source is
 // deliberately kept because the fixed host offers no conditional delete or
 // rename (auth.remove is unconditional), so removing it could discard a
-// concurrent sign-in. Host support for a conditional move is required before
-// deleting the source.
+// concurrent sign-in. A nonsecret sidecar journal records the migration so
+// a later canonical sign-out hides the source instead of resurrecting it.
+function migrationTargets(providerId, sourceKey) {
+  const prefix = String(sourceKey).split('#', 1)[0]
+  const suffix = sourceKey.startsWith(`${prefix}#`) ? sourceKey.slice(prefix.length) : ''
+  const targets = [suffix ? `${providerId}${suffix}` : providerId]
+  const digest = createHash('sha256').update(sourceKey).digest('hex')
+  targets.push(`${providerId}#${digest.slice(0, 8)}`)
+  for (let n = 2; n < 100; n++) targets.push(`${providerId}#${digest.slice(0, 8)}-${n}`)
+  return targets
+}
+
 async function migrateLegacySiteAuth(input, entry) {
   const client = input?.client?.auth
   if (!client || typeof client.lock !== 'function' || typeof client.set !== 'function') return
   if (!entry?.records?.length || !entry.providerId) return
-  for (const { key: sourceKey, record } of entry.records) {
-    const prefix = String(sourceKey).split('#', 1)[0]
-    if (prefix === entry.providerId) continue
-    const suffix = sourceKey.startsWith(`${prefix}#`) ? sourceKey.slice(prefix.length) : ''
-    const targets = [`${entry.providerId}${suffix}`]
-    // A bare key has no suffix to keep: when the provider id itself is the
-    // other account's key, fall back to a deterministic #<hash>.
-    if (!suffix) targets.push(`${entry.providerId}#${createHash('sha256').update(sourceKey).digest('hex').slice(0, 8)}`)
+  const rivals = entry.records.filter(({ key }) => String(key).split('#', 1)[0] !== entry.providerId)
+  if (!rivals.length) return
+  let journal
+  try { journal = await readMigrationJournal(input?.directory) }
+  catch { return }
+  for (const { key: sourceKey, record } of rivals) {
+    if (isMigratedSourceEntry(sourceKey, record, journal.sources[sourceKey])) continue
+    const identity = authIdentityOf(record)
+    if (!identity) continue
+    const targets = migrationTargets(entry.providerId, sourceKey)
     if (targets.includes(sourceKey)) continue
     try {
+      let migratedTarget = ''
       await client.lock({ path: { id: sourceKey } }, async current => {
         if (!current || authSite(current) !== entry.site || !isSub2ApiAuthKey(sourceKey, current)) return
         if (JSON.stringify(current) !== JSON.stringify(record)) return
+        if (!identityMatches(current, identity)) return
         const body = { ...current, metadata: { ...(isObject(current.metadata) ? current.metadata : {}), providerId: entry.providerId } }
         for (const targetKey of targets) {
           let placed = false
           await client.lock({ path: { id: targetKey } }, async occupied => {
-            if (occupied !== undefined) return
+            if (occupied !== undefined) {
+              const declared = meta(occupied, 'providerId')
+              const canonical = nonEmpty(declared)
+                ? declared === entry.providerId
+                : String(targetKey).split('#', 1)[0] === entry.providerId
+              if (canonical && sameAuthIdentity(occupied, current)) {
+                placed = true
+                migratedTarget = targetKey
+              }
+              return
+            }
             await client.set({ path: { id: targetKey }, body })
             await client.lock({ path: { id: targetKey } }, async saved => {
               if (JSON.stringify(saved) !== JSON.stringify(body)) return
               placed = true
+              migratedTarget = targetKey
             })
           })
-          if (placed) return
+          if (placed) break
         }
       })
+      if (migratedTarget) {
+        await updateMigrationJournal(input?.directory, sourceKey, {
+          providerId: entry.providerId,
+          targetKey: migratedTarget,
+          identity,
+        })
+      }
     } catch { /* a lock it cannot take leaves the source in place; retried next load */ }
   }
 }
 
-function entrySiteName(entry) {
-  return entry?.records?.map(({ record }) => meta(record, "siteName")).find(nonEmpty) || ""
+function entrySiteName(entry, providerId = entry?.providerId) {
+  const records = Array.isArray(entry?.records) ? entry.records : []
+  const canonical = records.filter((item) => isCanonicalRecord(item, providerId))
+  const list = canonical.length ? canonical : records
+  return list.map(({ record }) => meta(record, "siteName")).find(nonEmpty) || ""
 }
 
 function resolveSiteForSlot(value, fixedSite) {
@@ -1247,7 +1427,7 @@ async function server(input, options = {}, slot = 0) {
   const fixedSite = entry.site
   const matchesSlot = auth => (!fixedSite || authSite(auth) === fixedSite) &&
     (!meta(auth, 'providerId') || meta(auth, 'providerId') === providerId)
-  const fixedSiteName = entrySiteName(entry)
+  const fixedSiteName = entrySiteName(entry, providerId)
   let runtimeProvider = null
   const promptsForSite = (prompts) => fixedSite ? prompts.filter((prompt) => prompt.key !== "site") : prompts
   let signingIn = false
@@ -1257,21 +1437,22 @@ async function server(input, options = {}, slot = 0) {
     ? (fn) => authClient.lock({ path: { id: providerId } }, fn)
     : undefined
   const saveAccount = async (updated, base) => {
-    if (typeof authClient?.set !== 'function') return
+    if (typeof authClient?.set !== 'function') return false
     const write = async () => {
-      try { await authClient.set({ path: { id: providerId }, body: updated }) } catch {}
+      try { await authClient.set({ path: { id: providerId }, body: updated }); return true } catch { return false }
     }
     if (typeof authClient.lock !== 'function') return write()
-    let ran = false
+    let ran = false, saved = false
     try {
       await authClient.lock({ path: { id: providerId } }, async stored => {
         ran = true
         if (!stored) return
         if (base && sessionState(stored) !== sessionState(base)) return
-        await authClient.set({ path: { id: providerId }, body: updated })
+        try { await authClient.set({ path: { id: providerId }, body: updated }); saved = true } catch {}
       })
-    } catch { return }
-    if (!ran) await write()
+    } catch { return false }
+    if (!ran) return write()
+    return saved
   }
   // One provider per site: every account of a site — another panel user, a
   // key-only account, a second key — lands on the provider id that site
@@ -1309,19 +1490,23 @@ async function server(input, options = {}, slot = 0) {
     if (fixedSite) return providerId
     if (existing) return existing.providerId
     if (providerId === ID) return providerId
-    return derivedProviderId(site, new Set((latest ?? registryEntries).map(item => item.providerId)))
+    const used = latest?.used instanceof Set
+      ? latest.used
+      : new Set((latest ?? registryEntries).map(item => item.providerId))
+    return derivedProviderId(site, used)
   }
   const beginSignIn = async value => {
     const site = resolveSiteForSlot(value, fixedSite)
     const { current, latest } = await currentSlot(site)
     const existing = latest?.find(item => item.site && item.site === site)
     const currentForSite = existing ?? current
+    const target = targetProviderFor(latest, site, existing)
     return {
       site,
       before: currentForSite.records,
-      name: entrySiteName(currentForSite),
-      target: targetProviderFor(latest, site, existing),
-      shared: siteSharedPolicyFromRecords(currentForSite.records, site),
+      name: entrySiteName(currentForSite, target),
+      target,
+      shared: siteSharedPolicyFromRecords(currentForSite.records, site, target),
     }
   }
   const unchangedStartRecords = (before, current) => before.every(item =>
@@ -1368,18 +1553,7 @@ async function server(input, options = {}, slot = 0) {
         icon: SUB2API_ICON,
         single: false,
         same(a, b) {
-          if (siteOf(a) !== siteOf(b)) return false
-          const directA = meta(a, "directKeyDigest"), directB = meta(b, "directKeyDigest")
-          const modeA = meta(a, "authMode"), modeB = meta(b, "authMode")
-          if (modeA === "api-key" || modeB === "api-key" || directA || directB) {
-            if (modeA !== "api-key" || modeB !== "api-key") return false
-            const digestA = directA || secretDigest(a?.key), digestB = directB || secretDigest(b?.key)
-            return Boolean(digestA && digestB && digestA === digestB)
-          }
-          const uidA = meta(a, "userId"), uidB = meta(b, "userId")
-          if (uidA !== undefined && uidB !== undefined) return String(uidA) === String(uidB)
-          const emailA = loginEmailOf(a), emailB = loginEmailOf(b)
-          return nonEmpty(emailA) && nonEmpty(emailB) ? emailA.toLowerCase() === emailB.toLowerCase() : undefined
+          return sameAuthIdentity(a, b)
         },
       methods: [
         {
@@ -1648,4 +1822,5 @@ export const _internal = {
   modelRequest, runModelRequest, selectRouteForRequest, parseNamespacedApiId,
   savedApiKeys, catalogFromSources, safeMessage, MODEL_DEFAULTS,
   normalizeResponsesRequest, siteRegistry, siteAtSlot, ownPluginSpec, server,
+  authAliasMatches,
 }

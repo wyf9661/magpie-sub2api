@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import pluginModule from '../index.mjs';
 import { savedKeyRecords } from '../internal.mjs';
 
@@ -556,4 +557,86 @@ test('concurrent expired accounts share one renewal and one key snapshot write',
     assert.equal(q.calls.filter((call) => String(call.input).endsWith('/api/v1/auth/refresh')).length, 1);
     assert.equal(q.calls.filter((call) => String(call.input).includes('/api/v1/keys?')).length, 1);
   } finally { q.restore(); }
+});
+
+test('token rotation is persisted before the key list completes so a concurrent usage hook uses the new token', async () => {
+  const records = savedKeyRecords([{
+    id: 11, key: MODEL_KEY, platform: 'anthropic', groupId: 1, groupName: 'Group One',
+    unlimited: true, remaining: 0
+  }], 11);
+  const auth = panelAuth({ key: MODEL_KEY }, {
+    site: `${SITE}/refresh-race`,
+    apiKeyId: 11,
+    apiPlatform: 'anthropic',
+    apiKeys: records,
+    expiresAt: PAST
+  });
+  let current = structuredClone(auth);
+  const saves = [];
+  const held = new AsyncLocalStorage();
+  let tail = Promise.resolve();
+  const client = { auth: {
+    async lock({ path }, run) {
+      const id = path.id;
+      const store = held.getStore();
+      const read = () => current === undefined ? undefined : structuredClone(current);
+      if (store?.has(id)) return run(read());
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const wait = tail;
+      tail = wait.then(() => gate);
+      await wait;
+      try {
+        return await held.run(new Set([...(store ?? []), id]), () => run(read()));
+      } finally { release(); }
+    },
+    async set({ path, body }) { saves.push(structuredClone(body)); current = structuredClone(body); }
+  } };
+  const value = await pluginModule({ client });
+  let refreshCalls = 0, keysCalls = 0;
+  let keysStartedResolve;
+  const keysStarted = new Promise((resolve) => { keysStartedResolve = resolve; });
+  let keysContinue;
+  const keysGate = new Promise((resolve) => { keysContinue = resolve; });
+  const original = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/api/v1/auth/refresh')) {
+      refreshCalls++;
+      const body = JSON.parse(init.body || '{}');
+      if (body.refresh_token === REFRESH) {
+        return envelope({ access_token: NEW_ACCESS, refresh_token: NEW_REFRESH, expires_in: 3600, token_type: 'Bearer' });
+      }
+      return rejection(401, { code: 1, message: 'INVALID_REFRESH_TOKEN' });
+    }
+    if (url.pathname.endsWith('/api/v1/keys')) {
+      keysCalls++;
+      if (keysCalls === 1) { keysStartedResolve(); await keysGate; }
+      return keysPage([keyItem({ id: 11, key: MODEL_KEY })]);
+    }
+    if (url.pathname.endsWith('/api/v1/auth/me')) return envelope({ id: 11, email: EMAIL, balance: 5 });
+    if (url.pathname.endsWith('/v1/models')) return list([{ id: 'race-model', name: 'Race Model' }]);
+    throw new Error(`unexpected fetch: ${url.href}`);
+  };
+  try {
+    const modelsPromise = value.provider.models({}, { auth });
+    await keysStarted;
+    assert.equal(current.metadata.accessToken, NEW_ACCESS);
+    assert.equal(current.metadata.refreshToken, NEW_REFRESH);
+    assert.equal(saves.length, 1);
+    const usage = await value.auth.usage(async () => structuredClone(auth), {}, {});
+    assert.equal(usage.balance, '$5.00');
+    assert.equal(usage.signIn, undefined);
+    assert.equal(refreshCalls, 1);
+    keysContinue();
+    const models = await modelsPromise;
+    assert.ok(models['race-model']);
+    assert.equal(refreshCalls, 1);
+    assert.equal(current.metadata.accessToken, NEW_ACCESS);
+    assert.equal(current.metadata.refreshToken, NEW_REFRESH);
+    assert.equal(saves.length, 1);
+  } finally {
+    globalThis.fetch = original;
+    keysContinue();
+  }
 });
