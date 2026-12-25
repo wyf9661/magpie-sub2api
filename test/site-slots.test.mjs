@@ -516,3 +516,324 @@ test('a rival account key at one site is copied under the chosen provider id and
   assert.equal(two.first.auth.provider, canonical);
   assert.deepEqual(two.writes, []);
 });
+
+test('same loaded first-site add hook accepts a second account for its site and rejects another site', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-first-add-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'plugin-auth.json');
+  const hostInput = { directory };
+  const hook = await site00(hostInput);
+  assert.equal(hook.auth.provider, 'sub2api');
+  const site = 'https://one.example.test';
+  const models = [];
+  await withFetch(async url => {
+    const path = new URL(String(url)).pathname;
+    models.push(path);
+    if (path === '/v1/models') return Response.json({ object: 'list', data: [{ id: 'model-one' }] });
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {
+    const method = hook.auth.methods.find(item => item.label === 'API Key 直连');
+    const first = await method.authorize({ site, apiKey: 'key-first', accountName: 'First', protocol: 'responses', modelsPath: '' });
+    assert.equal(first.type, 'success');
+    assert.equal(first.provider, 'sub2api');
+    const firstRecord = { type: 'api', key: first.key, metadata: first.metadata };
+    await writeFile(file, JSON.stringify({ sub2api: firstRecord }));
+    const second = await method.authorize({ site, apiKey: 'key-second', accountName: 'Second', protocol: 'responses', modelsPath: '' });
+    assert.equal(second.type, 'success');
+    assert.equal(second.provider, 'sub2api');
+    assert.equal(second.metadata.providerId, 'sub2api');
+    const secondRecord = { type: 'api', key: second.key, metadata: second.metadata };
+    await writeFile(file, JSON.stringify({ sub2api: firstRecord, 'sub2api#second': secondRecord }));
+    assert.equal(hook.auth.same(firstRecord, secondRecord), false);
+    const calls = models.length;
+    const other = await method.authorize({ site: 'https://other.example.test', apiKey: 'key-other', accountName: 'Other', protocol: 'responses', modelsPath: '' });
+    assert.equal(other.type, 'failed');
+    assert.equal(models.length, calls);
+    const registry = await pluginInternals.siteRegistry(directory);
+    const entry = registry.find(item => item.site === site);
+    assert.equal(entry.providerId, 'sub2api');
+    assert.deepEqual(entry.records.map(({ key }) => key).sort(), ['sub2api', 'sub2api#second']);
+  });
+  const reload = await site00({ directory });
+  assert.equal(reload.auth.provider, 'sub2api');
+  await withFetch(async url => {
+    if (new URL(String(url)).pathname === '/v1/models') return Response.json({ object: 'list', data: [{ id: 'model-one' }] });
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {
+    const method = reload.auth.methods.find(item => item.label === 'API Key 直连');
+    const third = await method.authorize({ apiKey: 'key-third', accountName: 'Third', protocol: 'responses', modelsPath: '' });
+    assert.equal(third.type, 'success');
+    assert.equal(third.metadata.providerId, 'sub2api');
+  });
+});
+
+function migratedFixture(provider, site, key, email, token, id) {
+  return {
+    type: 'api', key,
+    metadata: {
+      site, providerId: provider, email, loginEmail: email, accessToken: token, apiKeyId: id,
+      apiKeys: [{ id, key, usable: true, unlimited: true, remaining: 0, active: true }],
+    },
+  };
+}
+
+function mockHostClient(directory, doc, writes, options = {}) {
+  let current = structuredClone(doc)
+  const removed = []
+  const client = { auth: {
+    async lock({ path }, run) {
+      return run(current[path.id] === undefined ? undefined : structuredClone(current[path.id]));
+    },
+    async set({ path, body }) {
+      writes.push(path.id);
+      const stored = options.corrupt === path.id ? options.corruptBody(body) : structuredClone(body);
+      current[path.id] = stored;
+      await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify(current));
+    },
+    async remove({ path }) { removed.push(path.id); delete current[path.id]; },
+  } };
+  return { client, removed, current: () => current };
+}
+
+test('migration only treats a target as placed after readback matches and keeps the source', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-migrate-readback-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const canonical = 'sub2api-first';
+  const rival = 'sub2api-rival';
+  const site = 'https://one.example.test';
+  const source = migratedFixture(canonical, site, 'key-two', 'two@example.test', 'tok-two', 2);
+  const doc = { [rival]: source };
+  await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify(doc));
+  const writes = [];
+  const { client, removed, current } = mockHostClient(directory, doc, writes, {
+    corrupt: canonical,
+    corruptBody: body => ({ ...body, metadata: { ...body.metadata, accessToken: 'tampered' } }),
+  });
+  await pluginInternals.server({ directory, client }, {}, 0);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0], canonical);
+  assert.match(writes[1], /^sub2api-first#[0-9a-f]{8}$/);
+  assert.deepEqual(current()[rival], source);
+  assert.equal(current()[writes[1]].metadata.providerId, canonical);
+  assert.equal(current()[writes[1]].metadata.accessToken, 'tok-two');
+  assert.deepEqual(removed, []);
+});
+
+test('migrated rival source is an alias only while an equivalent canonical copy exists', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-migrate-alias-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const canonical = 'sub2api-first';
+  const rival = 'sub2api-rival';
+  const site = 'https://one.example.test';
+  const doc = {
+    [canonical]: migratedFixture(canonical, site, 'key-one', 'one@example.test', 'tok-one', 1),
+    [rival]: migratedFixture(rival, site, 'key-two', 'two@example.test', 'tok-two', 2),
+  };
+  await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify(doc));
+  const writes = [];
+  const { client, removed } = mockHostClient(directory, doc, writes);
+  const hook = await pluginInternals.server({ directory, client }, {}, 0);
+  assert.equal(hook.auth.provider, canonical);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /^sub2api-first#[0-9a-f]{8}$/);
+  const fetchFor = (tokenId, email) => async url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/v1/auth/me') return json({ id: tokenId, email });
+    if (path === '/api/v1/keys') return json({ page: 1, page_size: 100, total: 1, pages: 1,
+      items: [{ id: tokenId, group_id: 1, status: 'active', key: `model-key-${tokenId}`, quota: 0, quota_used: 0 }] });
+    return Response.json({ object: 'list', data: [{ id: 'model' }] });
+  };
+  await withFetch(fetchFor(2, 'two@example.test'), async () => {
+    const same = await hook.auth.methods[1].authorize({ accessToken: 'tok-two-new', refreshToken: '', protocol: 'responses', usagePath: '', checkinStatusPath: '', checkinClaimPath: '' });
+    assert.equal(same.type, 'success');
+    assert.equal(same.metadata.providerId, canonical);
+  });
+  await withFetch(fetchFor(3, 'three@example.test'), async () => {
+    const another = await hook.auth.methods[1].authorize({ accessToken: 'tok-three', refreshToken: '', protocol: 'responses', usagePath: '', checkinStatusPath: '', checkinClaimPath: '' });
+    assert.equal(another.type, 'success');
+    assert.equal(another.metadata.providerId, canonical);
+  });
+  assert.deepEqual(removed, []);
+  const saved = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
+  assert.equal(saved[rival].metadata.accessToken, 'tok-two');
+  assert.equal(saved[rival].metadata.providerId, rival);
+  const fresh = await pluginInternals.server({ directory }, {}, 0);
+  await withFetch(fetchFor(4, 'four@example.test'), async () => {
+    const again = await fresh.auth.methods[1].authorize({ accessToken: 'tok-four', refreshToken: '', protocol: 'responses', usagePath: '', checkinStatusPath: '', checkinClaimPath: '' });
+    assert.equal(again.type, 'success');
+    assert.equal(again.metadata.providerId, canonical);
+  });
+});
+
+test('conflicting rival metadata rejects authorize unless the canonical copy matches exactly', async t => {
+  for (const mode of ['session', 'identity', 'missing-copy', 'wrong-provider']) {
+    const directory = await mkdtemp(join(tmpdir(), 'sub2api-migrate-stale-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const canonical = 'sub2api-first';
+    const rival = 'sub2api-rival';
+    const site = 'https://one.example.test';
+    const doc = {
+      [canonical]: migratedFixture(canonical, site, 'key-one', 'one@example.test', 'tok-one', 1),
+      [rival]: migratedFixture(rival, site, 'key-two', 'two@example.test', 'tok-two', 2),
+    };
+    await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify(doc));
+    const writes = [];
+    const { client } = mockHostClient(directory, doc, writes);
+    await pluginInternals.server({ directory, client }, {}, 0);
+    const saved = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
+    if (mode === 'session') saved[rival].metadata.accessToken = 'tok-two-new';
+    if (mode === 'identity') saved[rival].metadata.loginEmail = 'different@example.test';
+    if (mode === 'missing-copy') for (const key of Object.keys(saved)) if (key.startsWith(`${canonical}#`)) delete saved[key];
+    if (mode === 'wrong-provider') for (const key of Object.keys(saved)) if (key.startsWith(`${canonical}#`)) saved[key].metadata.providerId = rival;
+    await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify(saved));
+    const hook = await pluginInternals.server({ directory, client }, {}, 0);
+    let calls = 0;
+    await withFetch(async () => { calls++; throw new Error('unexpected fetch'); }, async () => {
+      const result = await hook.auth.methods[1].authorize({ accessToken: 'tok-new', refreshToken: '', protocol: 'responses', usagePath: '', checkinStatusPath: '', checkinClaimPath: '' });
+      assert.equal(result.type, 'failed', mode);
+      assert.match(result.error, /更改|changed|重新加载/, mode);
+    });
+    assert.equal(calls, 0, mode);
+    const after = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
+    assert.ok(after[rival], mode);
+    assert.equal(after[rival].metadata.accessToken, mode === 'session' ? 'tok-two-new' : 'tok-two', mode);
+  }
+});
+
+function sitePolicyFixture(directory, site, metadata = {}) {
+  return writeFile(join(directory, 'plugin-auth.json'), JSON.stringify({
+    sub2api: {
+      type: 'api', key: 'key-one',
+      metadata: {
+        site, providerId: 'sub2api', siteName: 'Site One',
+        email: 'one@example.test', loginEmail: 'one@example.test', userId: 1,
+        accessToken: 'access-one', refreshToken: 'refresh-one', password: 'password-one',
+        apiKeyId: 1, apiKeys: [{ id: 1, key: 'key-one', usable: true, unlimited: true, remaining: 0, active: true }],
+        usagePath: '/wallet/custom', usageStatsPath: '/stats/custom', usageUnit: 'USD',
+        checkinSite: 'https://checkin.example.test', checkinStatusPath: '/checkin/status', checkinClaimPath: '/checkin/claim',
+        checkinFormat: 'history', checkinStatusQuery: { month: '2026-12' }, checkinClaimBody: { mode: 'normal' },
+        checkinCookie: 'sid=first-cookie',
+        preferredGroups: ['公益', 14], userAgent: 'codex_cli_rs/1.0',
+        requestHeaders: { 'x-client-name': 'codex', authorization: 'Bearer leak', cookie: 'sid=leak', 'x-api-key': 'leak' },
+        ...metadata,
+      },
+    },
+  }));
+}
+
+test('second account on a site inherits shared non-secret policy and never sibling secrets', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-policy-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test';
+  await sitePolicyFixture(directory, site);
+  const hook = await site00({ directory });
+  let meHeaders;
+  await withFetch(async (url, init = {}) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/v1/auth/me') {
+      meHeaders = init.headers;
+      return json({ id: 2, email: 'two@example.test', balance: 3 });
+    }
+    if (path === '/api/v1/keys') return json({ page: 1, page_size: 100, total: 1, pages: 1,
+      items: [{ id: 2, group_id: 2, status: 'active', key: 'key-two', quota: 0, quota_used: 0 }] });
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {
+    const result = await hook.auth.methods[1].authorize({
+      siteName: '', accessToken: 'access-two', refreshToken: 'refresh-two', protocol: 'responses',
+      usagePath: '', checkinSite: '', checkinStatusPath: '', checkinClaimPath: '',
+    });
+    assert.equal(result.type, 'success');
+    assert.equal(result.metadata.siteName, 'Site One');
+    assert.equal(result.metadata.usagePath, '/wallet/custom');
+    assert.equal(result.metadata.usageStatsPath, '/stats/custom');
+    assert.equal(result.metadata.usageUnit, 'USD');
+    assert.equal(result.metadata.checkinSite, 'https://checkin.example.test');
+    assert.equal(result.metadata.checkinStatusPath, '/checkin/status');
+    assert.equal(result.metadata.checkinClaimPath, '/checkin/claim');
+    assert.equal(result.metadata.checkinFormat, 'history');
+    assert.deepEqual(result.metadata.checkinStatusQuery, { month: '2026-12' });
+    assert.deepEqual(result.metadata.checkinClaimBody, { mode: 'normal' });
+    assert.deepEqual(result.metadata.preferredGroups, ['公益', 14]);
+    assert.equal(result.metadata.userAgent, 'codex_cli_rs/1.0');
+    assert.deepEqual(result.metadata.requestHeaders, { 'x-client-name': 'codex' });
+    assert.equal(result.metadata.checkinCookie, undefined);
+    assert.equal(result.metadata.accessToken, 'access-two');
+    assert.equal(result.metadata.refreshToken, 'refresh-two');
+    assert.equal(result.metadata.password, undefined);
+    assert.equal(JSON.stringify(result.metadata).includes('access-one'), false);
+    assert.equal(JSON.stringify(result.metadata).includes('refresh-one'), false);
+    assert.equal(JSON.stringify(result.metadata).includes('password-one'), false);
+    assert.equal(JSON.stringify(result.metadata).includes('first-cookie'), false);
+    assert.deepEqual(result.metadata.apiKeys.map(key => key.id), [2]);
+    assert.equal(meHeaders['user-agent'], 'codex_cli_rs/1.0');
+    assert.equal(meHeaders['x-client-name'], 'codex');
+    assert.equal(meHeaders.cookie, undefined);
+    assert.equal(meHeaders['x-api-key'], undefined);
+  });
+});
+
+test('explicit shared policy fields override inherited site policy on a password sign-in', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-policy-explicit-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test';
+  await sitePolicyFixture(directory, site);
+  const hook = await site00({ directory });
+  await withFetch(async (url, init = {}) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/v1/auth/login') return json({ access_token: 'access-three', refresh_token: 'refresh-three', expires_in: 3600,
+      user: { id: 3, email: 'three@example.test' } });
+    if (path === '/api/v1/keys') return json({ page: 1, page_size: 100, total: 1, pages: 1,
+      items: [{ id: 3, group_id: 3, status: 'active', key: 'key-three', quota: 0, quota_used: 0 }] });
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {
+    const result = await hook.auth.methods[0].authorize({
+      siteName: '', email: 'three@example.test', password: 'password-three', operation: 'read', protocol: 'responses',
+      usagePath: '/override/wallet', preferredGroups: [7, 'Group Seven'],
+      userAgent: 'custom-agent/2.0', requestHeaders: { 'x-custom': 'yes', authorization: 'Bearer no' },
+      checkinCookie: 'sid=second-cookie',
+    });
+    assert.equal(result.type, 'success');
+    assert.equal(result.metadata.usagePath, '/override/wallet');
+    assert.equal(result.metadata.usageStatsPath, '/stats/custom');
+    assert.equal(result.metadata.checkinSite, 'https://checkin.example.test');
+    assert.deepEqual(result.metadata.preferredGroups, [7, 'Group Seven']);
+    assert.equal(result.metadata.userAgent, 'custom-agent/2.0');
+    assert.deepEqual(result.metadata.requestHeaders, { 'x-custom': 'yes' });
+    assert.equal(result.metadata.checkinCookie, 'sid=second-cookie');
+    assert.equal(result.metadata.accessToken, 'access-three');
+    assert.equal(result.metadata.refreshToken, 'refresh-three');
+    assert.equal(JSON.stringify(result.metadata).includes('first-cookie'), false);
+  });
+});
+
+test('direct key account inherits shared site policy and modelsPath without panel secrets', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-policy-direct-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test/service';
+  await sitePolicyFixture(directory, site, { modelsPath: '/service/v1/models' });
+  const hook = await site00({ directory });
+  let calls = [];
+  await withFetch(async (url, init = {}) => {
+    calls.push({ url: String(url), headers: init.headers });
+    if (new URL(String(url)).pathname === '/service/v1/models') {
+      return Response.json({ object: 'list', data: [{ id: 'direct-model' }] });
+    }
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {
+    const method = hook.auth.methods.find(item => item.label === 'API Key 直连');
+    const result = await method.authorize({ apiKey: 'direct-key-one', accountName: 'Direct', protocol: 'responses', modelsPath: '' });
+    assert.equal(result.type, 'success');
+    assert.equal(new URL(calls[0].url).pathname, '/service/v1/models');
+    assert.equal(calls[0].headers['user-agent'], 'codex_cli_rs/1.0');
+    assert.equal(calls[0].headers['x-client-name'], 'codex');
+    assert.equal(result.metadata.modelsPath, '/service/v1/models');
+    assert.equal(result.metadata.userAgent, 'codex_cli_rs/1.0');
+    assert.deepEqual(result.metadata.requestHeaders, { 'x-client-name': 'codex' });
+    assert.deepEqual(result.metadata.preferredGroups, ['公益', 14]);
+    assert.equal(result.metadata.checkinCookie, undefined);
+    assert.equal(result.metadata.accessToken, undefined);
+    assert.equal(result.metadata.refreshToken, undefined);
+    assert.equal(result.metadata.password, undefined);
+    assert.equal(JSON.stringify(result.metadata).includes('password-one'), false);
+  });
+});

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { networkInterfaces, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -17,9 +17,9 @@ const directory = await mkdtemp(join(tmpdir(), 'sub2api-host-'))
 const authPath = join(directory, 'plugin-auth.json')
 const readAuth = async () => JSON.parse(await readFile(authPath, 'utf8'))
 const children = []
-const rpcHost = async () => {
+const rpcHost = async ({ directory: dir = directory, authPath: file = authPath } = {}) => {
   const child = spawn('bun', [host], { stdio: ['pipe', 'pipe', 'inherit'], env: {
-    PATH: process.env.PATH, HOME: directory, TMPDIR: tmpdir() } })
+    PATH: process.env.PATH, HOME: dir, TMPDIR: tmpdir() } })
   children.push(child)
   let seq = 0
   const pending = new Map()
@@ -41,7 +41,7 @@ const rpcHost = async () => {
       child.stdin.write(JSON.stringify({ id, method, params }) + '\n')
     })
   }
-  const { plugins } = await rpc('init', { authPath, directory, plugins: [{ spec: 'local-sub2api', target }] })
+  const { plugins } = await rpc('init', { authPath: file, directory: dir, plugins: [{ spec: 'local-sub2api', target }] })
   assert.equal(plugins[0].error, undefined)
   return { rpc, ids: plugins[0].provides }
 }
@@ -286,6 +286,98 @@ try {
   assert.equal(finalSaved[third.account].metadata.loginEmail, 'third@example.test')
   assert.equal(finalSaved[alpha.account].key, 'direct-key-alpha')
   console.log('Same-site multi-account: two panel users, two direct keys, mixed, dedupe, per-account logout, isolated models/usage/checkin verified')
+
+  // First site added to an empty host under the initial add provider id
+  // (sub2api) must accept a second account for that same site in the same
+  // running host process, inherit site-shared non-secret policy, keep host
+  // auth.same dedupe, and reject a different site on the same slot.
+  const firstDir = join(directory, 'first-site')
+  const firstAuthPath = join(firstDir, 'plugin-auth.json')
+  await mkdir(firstDir, { recursive: true })
+  const firstHost = await rpcHost({ directory: firstDir, authPath: firstAuthPath })
+  assert.deepEqual(firstHost.ids, ['sub2api'])
+  const passwordKeyOf = email => Object.keys(users[email]).find(key => key !== 'id')
+  const panelInput = (email, extra = {}) => ({
+    site, siteName: '', email, [passwordKeyOf(email)]: users[email][passwordKeyOf(email)],
+    operation: 'read', protocol: 'responses', ...extra,
+  })
+  const firstLogin = await firstHost.rpc('apiKey', { provider: 'sub2api', method: 0, inputs: panelInput('local@example.test', {
+    usagePath: '/wallet/custom', preferredGroups: ['Group 1'], userAgent: 'offline-agent/1.0',
+    requestHeaders: { 'x-client-name': 'offline', authorization: 'Bearer ignored' }, checkinCookie: 'sid=first-cookie',
+  }) })
+  assert.equal(firstLogin.ok, true)
+  assert.equal(firstLogin.provider, 'sub2api')
+  assert.equal(firstLogin.account, 'sub2api')
+  const secondLogin = await firstHost.rpc('apiKey', { provider: 'sub2api', method: 0, inputs: panelInput('second@example.test') })
+  assert.equal(secondLogin.ok, true)
+  assert.equal(secondLogin.provider, 'sub2api')
+  assert.ok(secondLogin.account.startsWith('sub2api#') && secondLogin.account !== firstLogin.account)
+  let firstSaved = JSON.parse(await readFile(firstAuthPath, 'utf8'))
+  assert.deepEqual(Object.keys(firstSaved).sort(), [firstLogin.account, secondLogin.account].sort())
+  assert.equal(firstSaved[secondLogin.account].metadata.usagePath, '/wallet/custom')
+  assert.equal(firstSaved[secondLogin.account].metadata.userAgent, 'offline-agent/1.0')
+  assert.deepEqual(firstSaved[secondLogin.account].metadata.requestHeaders, { 'x-client-name': 'offline' })
+  assert.deepEqual(firstSaved[secondLogin.account].metadata.preferredGroups, ['Group 1'])
+  assert.equal(firstSaved[secondLogin.account].metadata.checkinCookie, undefined)
+  assert.notEqual(firstSaved[secondLogin.account].metadata.accessToken, firstSaved[firstLogin.account].metadata.accessToken)
+  const duplicateSecond = await firstHost.rpc('apiKey', { provider: 'sub2api', method: 0, inputs: panelInput('second@example.test') })
+  assert.equal(duplicateSecond.ok, true)
+  assert.equal(duplicateSecond.account, secondLogin.account)
+  firstSaved = JSON.parse(await readFile(firstAuthPath, 'utf8'))
+  assert.equal(Object.keys(firstSaved).length, 2)
+  const hitsBeforeCollision = hits.length
+  const collision = await firstHost.rpc('apiKey', { provider: 'sub2api', method: 0, inputs: panelInput('third@example.test', { site: site + '/other' }) })
+  assert.equal(collision.ok, false)
+  assert.equal(hits.length, hitsBeforeCollision)
+  assert.equal(Object.keys(JSON.parse(await readFile(firstAuthPath, 'utf8'))).length, 2)
+  console.log('First-site add hook: second same-site account, shared policy, duplicate same account and different-site collision verified in one host')
+
+  // A rival-prefix record at an existing site is copied under the canonical
+  // provider id while its source stays; the source is accepted as an alias
+  // only because the canonical copy exists and matches. Same and another
+  // account can then sign in and a fresh host stays usable.
+  const migrateDir = join(directory, 'migration')
+  const migrateAuthPath = join(migrateDir, 'plugin-auth.json')
+  await mkdir(migrateDir, { recursive: true })
+  const migrateRecord = (key, provider, email, token, userId, keyId) => ({
+    type: 'api', key,
+    metadata: {
+      site, providerId: provider, email, loginEmail: email, userId, protocol: 'responses', accessToken: token,
+      apiKeyId: keyId, apiKeys: [{ id: keyId, key, usable: true, unlimited: true, remaining: 0, active: true,
+        groupId: keyId, groupName: `Group ${keyId}`, platform: 'openai' }],
+    },
+  })
+  const migrateDoc = {
+    sub2api: migrateRecord('test-model-key-1', 'sub2api', 'local@example.test', 'test-current', 1, 1),
+    'sub2api-rival': migrateRecord('test-model-key-2', 'sub2api-rival', 'third@example.test', 'test-extra', 3, 2),
+  }
+  await writeFile(migrateAuthPath, JSON.stringify(migrateDoc))
+  const migrated = await rpcHost({ directory: migrateDir, authPath: migrateAuthPath })
+  assert.deepEqual(migrated.ids, ['sub2api', 'sub2api-add'])
+  let migratedAuth = JSON.parse(await readFile(migrateAuthPath, 'utf8'))
+  assert.deepEqual(migratedAuth['sub2api-rival'], migrateDoc['sub2api-rival'])
+  const migratedCopy = Object.keys(migratedAuth).find(key => key.startsWith('sub2api#') && key !== 'sub2api')
+  assert.ok(migratedCopy)
+  assert.equal(migratedAuth[migratedCopy].metadata.providerId, 'sub2api')
+  assert.equal(migratedAuth[migratedCopy].metadata.loginEmail, 'third@example.test')
+  const atInput = token => ({ siteName: '', accessToken: token, refreshToken: '', protocol: 'responses',
+    usagePath: '', checkinSite: '', checkinStatusPath: '', checkinClaimPath: '' })
+  const sameAccount = await migrated.rpc('apiKey', { provider: 'sub2api', method: 1, inputs: atInput('test-current') })
+  assert.equal(sameAccount.ok, true)
+  assert.equal(sameAccount.account, 'sub2api')
+  const anotherAccount = await migrated.rpc('apiKey', { provider: 'sub2api', method: 1, inputs: atInput('test-extra') })
+  assert.equal(anotherAccount.ok, true)
+  assert.equal(anotherAccount.account, migratedCopy)
+  migratedAuth = JSON.parse(await readFile(migrateAuthPath, 'utf8'))
+  assert.ok(migratedAuth.sub2api)
+  assert.ok(migratedAuth[migratedCopy])
+  assert.deepEqual(migratedAuth['sub2api-rival'], migrateDoc['sub2api-rival'])
+  const migratedReload = await rpcHost({ directory: migrateDir, authPath: migrateAuthPath })
+  assert.deepEqual(migratedReload.ids, ['sub2api', 'sub2api-add'])
+  const usableAgain = await migratedReload.rpc('apiKey', { provider: 'sub2api', method: 1, inputs: atInput('test-extra') })
+  assert.equal(usableAgain.ok, true)
+  assert.equal(usableAgain.account, migratedCopy)
+  console.log('Rival migration: source kept, canonical alias usable, same/another logins and fresh host verified')
   assert.equal((await readdir(directory)).filter(name => name.endsWith('.lock')).length, 0)
 } finally {
   for (const child of children) child.stdin.end()

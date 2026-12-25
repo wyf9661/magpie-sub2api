@@ -656,6 +656,7 @@ async function discoverModelSources(site, keys, protocol, opts = {}) {
   const sources = []
   let index = 0
   const modelsPath = opts.modelsPath || "/v1/models"
+  const rootRelative = opts.rootRelative === true
   const worker = async () => {
     for (;;) {
       const current = index++
@@ -664,7 +665,7 @@ async function discoverModelSources(site, keys, protocol, opts = {}) {
       try {
         const items = await request(site, modelsPath, {
           token: key.key, format: "openai", signal, timeoutMs: 8_000,
-          headers: opts.headers,
+          headers: opts.headers, rootRelative,
         })
         sources.push({
           items,
@@ -778,6 +779,132 @@ function endpointMetadata(site, inputs) {
     if (nonEmpty(value)) metadata[pathField] = normalizeEndpointPath(base, value)
   }
   return metadata
+}
+
+function safeSharedUserAgent(value) {
+  if (typeof value !== "string") return undefined
+  const text = value.trim()
+  if (!text || text.length > 512 || /[\u0000-\u001f\u007f]/.test(text)) return undefined
+  return text
+}
+
+function safeSharedRequestHeaders(value) {
+  if (!isObject(value)) return undefined
+  const headers = {}
+  for (const [name, raw] of Object.entries(value)) {
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) continue
+    if (/^(authorization|cookie|host|content-length|proxy-authorization|x-api-key|x-goog-api-key|api-key)$/i.test(name)) continue
+    if (typeof raw !== "string" || /[\r\n\u0000]/.test(raw)) continue
+    headers[name] = raw
+  }
+  return Object.keys(headers).length ? headers : undefined
+}
+
+function normalizedSharedGroups(value) {
+  if (!Array.isArray(value)) return undefined
+  const out = [], seen = new Set()
+  for (const entry of value) {
+    let item, text
+    if (typeof entry === "number" && Number.isFinite(entry)) { item = entry; text = String(entry) }
+    else if (typeof entry === "string") {
+      const trimmed = entry.trim()
+      if (!trimmed) continue
+      item = trimmed; text = trimmed
+    } else continue
+    if (seen.has(text)) continue
+    seen.add(text); out.push(item)
+  }
+  return out.length ? out : undefined
+}
+
+function clonePlainObject(value) {
+  if (!isObject(value) || !Object.keys(value).length) return undefined
+  try { return structuredClone(value) } catch { return undefined }
+}
+
+// Site-wide non-secret policy a new account of an existing site inherits.
+// Credentials, cookies and per-account key material are deliberately absent.
+function siteSharedPolicyFromRecords(records, site) {
+  const policy = {}
+  const list = Array.isArray(records) ? records : []
+  const pick = (fields, accept = value => value !== undefined && value !== null && !(typeof value === "string" && value.length === 0)) => {
+    for (const { record } of list) {
+      for (const field of fields) {
+        const value = meta(record, field)
+        if (accept(value)) return value
+      }
+    }
+    return undefined
+  }
+  const rawCheckinSite = pick(["checkinSite"], nonEmpty)
+  if (rawCheckinSite) {
+    try { policy.checkinSite = normalizeSite(rawCheckinSite) } catch {}
+  }
+  const paths = [
+    ["usagePath", "usageUrl", site],
+    ["usageStatsPath", "usageStatsUrl", site],
+    ["checkinStatusPath", "checkinStatusUrl", policy.checkinSite || site],
+    ["checkinClaimPath", "checkinClaimUrl", policy.checkinSite || site],
+    ["modelsPath", null, site],
+  ]
+  for (const [pathField, urlField, baseSite] of paths) {
+    const fields = urlField ? [pathField, urlField] : [pathField]
+    const value = pick(fields, nonEmpty)
+    if (typeof value !== "string") continue
+    try { policy[pathField] = normalizeEndpointPath(baseSite, value) } catch {}
+  }
+  for (const field of ["usageUnit", "checkinFormat"]) {
+    const value = pick([field], nonEmpty)
+    if (typeof value === "string") policy[field] = value
+  }
+  const query = pick(["checkinStatusQuery"], value => isObject(value) && Object.keys(value).length > 0)
+  if (isObject(query)) policy.checkinStatusQuery = structuredClone(query)
+  const claimBody = pick(["checkinClaimBody"], value => isObject(value) && Object.keys(value).length > 0)
+  if (isObject(claimBody)) policy.checkinClaimBody = structuredClone(claimBody)
+  const groups = normalizedSharedGroups(pick(["preferredGroups"], value => Array.isArray(value) && value.length > 0))
+  if (groups) policy.preferredGroups = groups
+  const userAgent = safeSharedUserAgent(pick(["userAgent"], nonEmpty))
+  if (userAgent) policy.userAgent = userAgent
+  const headers = safeSharedRequestHeaders(pick(["requestHeaders"], value => isObject(value) && Object.keys(value).length > 0))
+  if (headers) policy.requestHeaders = headers
+  return policy
+}
+
+function siteSharedPolicyFromInputs(inputs, site) {
+  const answers = isObject(inputs) ? inputs : {}
+  const policy = endpointMetadata(site, answers)
+  for (const field of ["usageUnit", "checkinFormat"]) {
+    if (nonEmpty(answers[field])) policy[field] = answers[field]
+  }
+  const query = clonePlainObject(answers.checkinStatusQuery)
+  if (query) policy.checkinStatusQuery = query
+  const claimBody = clonePlainObject(answers.checkinClaimBody)
+  if (claimBody) policy.checkinClaimBody = claimBody
+  const groups = normalizedSharedGroups(answers.preferredGroups)
+  if (groups) policy.preferredGroups = groups
+  const userAgent = safeSharedUserAgent(answers.userAgent)
+  if (userAgent) policy.userAgent = userAgent
+  const headers = safeSharedRequestHeaders(answers.requestHeaders)
+  if (headers) policy.requestHeaders = headers
+  const cookie = typeof answers.checkinCookie === "string" ? answers.checkinCookie.trim() : ""
+  if (cookie) policy.checkinCookie = cookie
+  return policy
+}
+
+function applySiteSharedPolicy(metadata, start, inputs, site) {
+  const inherited = isObject(start?.shared) ? start.shared : {}
+  const explicit = siteSharedPolicyFromInputs(inputs, site)
+  for (const [field, value] of Object.entries({ ...inherited, ...explicit })) {
+    if (value !== undefined) metadata[field] = structuredClone(value)
+  }
+  return metadata
+}
+
+function modelHeadersOf(auth) {
+  const metadata = isObject(auth?.metadata) ? auth.metadata : {}
+  const headers = { ...(isObject(metadata.requestHeaders) ? metadata.requestHeaders : {}) }
+  if (nonEmpty(metadata.userAgent)) headers["user-agent"] = metadata.userAgent
+  return headers
 }
 
 const AT_PROMPTS = [
@@ -894,6 +1021,42 @@ function authSite(record) {
   const value = meta(record, "site")
   if (!nonEmpty(value)) return ""
   try { return normalizeSite(value) } catch { return "" }
+}
+
+// A migrated source may be treated as an alias only when a canonical copy has
+// the same identity, site and session credentials. A stale or different
+// source is not an alias.
+function authAliasMatches(a, b) {
+  const site = authSite(a)
+  if (!site || site !== authSite(b)) return false
+  if (sessionState(a) !== sessionState(b)) return false
+  const directA = meta(a, "authMode") === "api-key" || nonEmpty(meta(a, "directKeyDigest"))
+  const directB = meta(b, "authMode") === "api-key" || nonEmpty(meta(b, "directKeyDigest"))
+  if (directA !== directB) return false
+  if (directA) {
+    const digestA = meta(a, "directKeyDigest") || secretDigest(a?.key)
+    const digestB = meta(b, "directKeyDigest") || secretDigest(b?.key)
+    return Boolean(digestA && digestB && digestA === digestB)
+  }
+  const uidA = meta(a, "userId"), uidB = meta(b, "userId")
+  if (uidA !== undefined && uidA !== null && uidB !== undefined && uidB !== null) {
+    return String(uidA) === String(uidB)
+  }
+  const emailA = String(meta(a, "loginEmail") || meta(a, "email") || "").trim().toLowerCase()
+  const emailB = String(meta(b, "loginEmail") || meta(b, "email") || "").trim().toLowerCase()
+  return Boolean(emailA && emailB && emailA === emailB)
+}
+
+function hasEquivalentCanonicalCopy(entry, item, providerId) {
+  if (!authSite(item.record)) return false
+  return entry.records.some(candidate => {
+    if (candidate.key === item.key) return false
+    const declared = meta(candidate.record, "providerId")
+    const canonical = nonEmpty(declared)
+      ? declared === providerId
+      : candidate.key.split("#", 1)[0] === providerId
+    return canonical && authAliasMatches(item.record, candidate.record)
+  })
 }
 
 async function providerKeptModelIds(directory, providerId) {
@@ -1051,8 +1214,8 @@ async function migrateLegacySiteAuth(input, entry) {
             await client.set({ path: { id: targetKey }, body })
             await client.lock({ path: { id: targetKey } }, async saved => {
               if (JSON.stringify(saved) !== JSON.stringify(body)) return
+              placed = true
             })
-            placed = true
           })
           if (placed) return
         }
@@ -1114,21 +1277,32 @@ async function server(input, options = {}, slot = 0) {
   // key-only account, a second key — lands on the provider id that site
   // already has. The host saves an authorize result under result.provider
   // with a fresh account key, so joining never overwrites an account.
-  const currentSlot = async () => {
+  const currentSlot = async (expectedSite = null) => {
     if (!directory) return { current: entry, latest: null }
     const latest = await siteRegistry(directory)
     const current = latest.find(item => item.providerId === providerId)
     const belongs = ({ key, record }) => {
       const declared = meta(record, 'providerId')
-      if (nonEmpty(declared)) return declared === providerId
+      if (nonEmpty(declared)) {
+        if (declared === providerId) return true
+        return hasEquivalentCanonicalCopy(current, { key, record }, providerId)
+      }
       return key.split('#', 1)[0] === providerId || Boolean(fixedSite)
     }
-    if (!current || current.site !== fixedSite ||
-        !current.records.every(belongs)) throw conflict()
-    // The add slot must not have been claimed by a record saved under its
-    // own id while another site's group already took that id.
-    if (!fixedSite && latest.some(item => item.records.some(({ key }) =>
-      key.split('#', 1)[0] === providerId))) throw conflict()
+    if (!current || !current.records.every(belongs)) throw conflict()
+    if (fixedSite) {
+      if (current.site !== fixedSite) throw conflict()
+    } else {
+      // The initial add slot (sub2api on an empty host) is bound to the first
+      // site saved under its provider id during this host load. It may add
+      // more accounts for that same site, but must not switch to another site
+      // or accept records saved under its own id by a rival site group.
+      if (current.site) {
+        if (expectedSite !== null && expectedSite !== current.site) throw conflict()
+      }
+      if (latest.some(item => item !== current && item.records.some(({ key }) =>
+        key.split('#', 1)[0] === providerId))) throw conflict()
+    }
     return { current, latest }
   }
   const targetProviderFor = (latest, site, existing) => {
@@ -1139,7 +1313,7 @@ async function server(input, options = {}, slot = 0) {
   }
   const beginSignIn = async value => {
     const site = resolveSiteForSlot(value, fixedSite)
-    const { current, latest } = await currentSlot()
+    const { current, latest } = await currentSlot(site)
     const existing = latest?.find(item => item.site && item.site === site)
     const currentForSite = existing ?? current
     return {
@@ -1147,12 +1321,13 @@ async function server(input, options = {}, slot = 0) {
       before: currentForSite.records,
       name: entrySiteName(currentForSite),
       target: targetProviderFor(latest, site, existing),
+      shared: siteSharedPolicyFromRecords(currentForSite.records, site),
     }
   }
   const unchangedStartRecords = (before, current) => before.every(item =>
     current.some(latest => latest.key === item.key && JSON.stringify(latest.record) === JSON.stringify(item.record)))
   const revalidateSignIn = async start => {
-    const { latest } = await currentSlot()
+    const { latest } = await currentSlot(start.site)
     const existing = latest?.find(item => item.site && item.site === start.site)
     if (!unchangedStartRecords(start.before, existing?.records ?? [])) throw conflict()
     const target = targetProviderFor(latest, start.site, existing)
@@ -1237,6 +1412,7 @@ async function server(input, options = {}, slot = 0) {
               if (operationChoice(inputs?.operation) !== "read") return { type: "failed", error: "Only read-only API key synchronization is supported." }
               const protocol = protocolChoice(inputs?.protocol)
               const auth = await login(site, inputs?.email, inputs?.password, { signal })
+              applySiteSharedPolicy(auth.metadata, start, inputs, site)
               const chosenName = siteName || start.name
               if (chosenName) auth.metadata.siteName = chosenName
               else delete auth.metadata.siteName
@@ -1278,18 +1454,11 @@ async function server(input, options = {}, slot = 0) {
                 type: "api",
                 key: "",
                 metadata: {
-          site, accessToken, ...(refreshToken ? { refreshToken } : {}), ...endpointMetadata(site, inputs),
-          ...(inputs?.legacyGptMigration === true ? { legacyGptMigration: true } : {}),
-          ...(typeof inputs?.userAgent === 'string' ? { userAgent: inputs.userAgent } : {}),
-          ...(isObject(inputs?.requestHeaders) ? { requestHeaders: inputs.requestHeaders } : {}),
-          ...(typeof inputs?.checkinFormat === 'string' ? { checkinFormat: inputs.checkinFormat } : {}),
-          ...(typeof inputs?.checkinCookie === 'string' && inputs.checkinCookie.trim() ? { checkinCookie: inputs.checkinCookie.trim() } : {}),
-          ...(isObject(inputs?.checkinClaimBody) ? { checkinClaimBody: inputs.checkinClaimBody } : {}),
-          ...(isObject(inputs?.checkinStatusQuery) ? { checkinStatusQuery: inputs.checkinStatusQuery } : {}),
-          ...(typeof inputs?.usageUnit === 'string' ? { usageUnit: inputs.usageUnit } : {}),
-          ...(typeof inputs?.usageStatsPath === 'string' ? { usageStatsPath: normalizeEndpointPath(site, inputs.usageStatsPath) } : {}),
-        },
+                  site, accessToken, ...(refreshToken ? { refreshToken } : {}),
+                  ...(inputs?.legacyGptMigration === true ? { legacyGptMigration: true } : {}),
+                },
               }
+              applySiteSharedPolicy(auth.metadata, start, inputs, site)
               const me = await authenticatedRequest(auth, "/api/v1/auth/me", { signal })
               auth = me.auth
               const user = isObject(me?.data) ? me.data : {}
@@ -1344,7 +1513,16 @@ async function server(input, options = {}, slot = 0) {
                 throw new ApiError("invalid_input", "显示名称无效。", { reason: "invalid_input" })
               }
               const customModels = String(inputs?.modelsPath ?? "").trim()
-              const modelsPath = customModels ? normalizeEndpointPath(start.site, customModels) : "/v1/models"
+              const inheritedModels = nonEmpty(start.shared?.modelsPath) ? start.shared.modelsPath : ""
+              let modelsPath = "/v1/models"
+              let customModelsPath = ""
+              if (customModels) {
+                modelsPath = normalizeEndpointPath(start.site, customModels)
+                customModelsPath = modelsPath
+              } else if (inheritedModels) {
+                modelsPath = inheritedModels
+                customModelsPath = inheritedModels
+              }
               const base = {
                 site: start.site,
                 protocol: protocolChoice(inputs?.protocol),
@@ -1355,10 +1533,13 @@ async function server(input, options = {}, slot = 0) {
                 email: nonEmpty(accountName) ? accountName : "API Key 直连",
                 ...(siteName || start.name ? { siteName: siteName || start.name } : {}),
                 ...(accountName ? { accountName } : {}),
-                ...(customModels ? { modelsPath } : {}),
               }
+              applySiteSharedPolicy(base, start, inputs, start.site)
+              if (customModelsPath) base.modelsPath = modelsPath
+              else delete base.modelsPath
               const auth = { type: "api", key: secret, metadata: base }
-              const models = await request(start.site, modelsPath, { token: secret, format: "openai", signal })
+              const headers = modelHeadersOf(auth)
+              const models = await request(start.site, modelsPath, { token: secret, format: "openai", signal, headers, rootRelative: Boolean(customModelsPath) })
               if (!Array.isArray(models)) throw new Error("invalid model list")
               const safeModels = models.map(item => ({ id: item?.id, name: item?.name })).filter(item => nonEmpty(item.id))
               if (!safeModels.length) throw new ApiError("no_valid_key", "该 Key 没有可用模型。", { reason: "no_valid_key" })
@@ -1431,11 +1612,17 @@ async function server(input, options = {}, slot = 0) {
         }
         try {
           const metadata = isObject(auth?.metadata) ? auth.metadata : {}
-          const headers = { ...(isObject(metadata.requestHeaders) ? metadata.requestHeaders : {}) }
-          if (nonEmpty(metadata.userAgent)) headers['user-agent'] = metadata.userAgent
-          let modelsPath = "/v1/models"
-          try { if (nonEmpty(metadata.modelsPath)) modelsPath = normalizeEndpointPath(site, metadata.modelsPath) } catch {}
-          const sources = await discoverModelSources(site, keys, protocol, { signal, headers, modelsPath })
+          const headers = modelHeadersOf(auth)
+          let modelsPath = "/v1/models", modelsRootRelative = false
+          if (nonEmpty(metadata.modelsPath)) {
+            try {
+              modelsPath = normalizeEndpointPath(site, metadata.modelsPath)
+              modelsRootRelative = true
+            } catch {}
+          }
+          const sources = await discoverModelSources(site, keys, protocol, {
+            signal, headers, modelsPath, rootRelative: modelsRootRelative,
+          })
           if (!sources.length) throw new Error("no model source")
           const legacyIds = await providerKeptModelIds(directory, providerId)
           const catalog = catalogFromSources(sources, {

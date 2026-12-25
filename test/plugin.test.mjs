@@ -1021,6 +1021,42 @@ test('direct sign-in uses a configurable same-origin model path and keeps panel 
   } finally { bad.restore(); }
 });
 
+test('custom modelsPath resolves as same-origin root-relative without doubling a site base path', async () => {
+  const { value } = await hooks();
+  const method = value.auth.methods.find((item) => item.label === 'API Key 直连');
+  const prefixed = 'https://api.example.test/service/';
+  const normalizedPrefixed = 'https://api.example.test/service';
+  const cases = [
+    [prefixed, `${normalizedPrefixed}/v1/models`, '/service/v1/models'],
+    [prefixed, '/service/v1/models', '/service/v1/models'],
+    [prefixed, '/v1/models', '/v1/models'],
+    [SITE, `${SITE}/api/v1/models`, '/api/v1/models'],
+    [SITE, '/api/v1/models', '/api/v1/models'],
+  ];
+  for (const [site, modelsPath, expected] of cases) {
+    const q = mockFetch(list([{ id: 'm-one' }]), list([{ id: 'm-one' }]));
+    try {
+      const result = await method.authorize({ site, apiKey: 'direct-key-one', accountName: '', protocol: 'responses', modelsPath });
+      assert.equal(result.type, 'success', `${site} ${modelsPath}`);
+      assert.equal(new URL(String(q.calls[0].input)).pathname, expected, `${site} ${modelsPath}`);
+      assert.equal(result.metadata.modelsPath, expected, `${site} ${modelsPath}`);
+      const auth = { type: 'api', key: result.key, metadata: result.metadata };
+      const models = await value.provider.models({}, { auth });
+      assert.ok(models['m-one']);
+      assert.equal(new URL(String(q.calls[1].input)).pathname, expected, `${site} ${modelsPath} models`);
+    } finally { q.restore(); }
+  }
+  const bad = mockFetch();
+  try {
+    const rejected = await method.authorize({
+      site: prefixed, apiKey: 'direct-key-one', accountName: '', protocol: 'responses',
+      modelsPath: 'https://evil.example.test/service/v1/models',
+    });
+    assert.equal(rejected.type, 'failed');
+    assert.equal(bad.calls.length, 0);
+  } finally { bad.restore(); }
+});
+
 test('direct-only accounts answer usage and check-in locally with no network or refresh', async () => {
   const { value } = await hooks();
   const auth = {

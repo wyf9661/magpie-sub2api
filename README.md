@@ -42,8 +42,14 @@ magpie plugin login sub2api 3   # API Key 直连（面板外 Key，仅同源模�
 `refreshToken` 续期（刷新会轮换 refresh token，插件会写回）。
 
 方法 3（API Key 直连）的提示：站点根地址 → 站点显示名称（可留空）→ `apiKey` → 账号显示名称（可留空）→ 协议 →
-模型发现路径 `modelsPath`（可留空使用 `/v1/models`，只允许同源根相对路径）。该方法不要求面板账号，不调用任何
+模型发现路径 `modelsPath`（可留空使用默认 `/v1/models`；支持同源根相对路径或同源绝对 URL，按根相对语义解析，跨站 URL 会在本地拒绝）。该方法不要求面板账号，不调用任何
 `/api/v1/*` 面板接口，也不会为它查询余额或签到。
+
+## 站点共享策略与账号私有数据
+
+同一站点新增第二个及后续账号时，会从该站点已有账号继承非敏感站点策略（本次显式填写或传入的值优先）：`usagePath` / `usageUrl`、`usageStatsPath` / `usageStatsUrl`、`usageUnit`、`checkinSite`、`checkinStatusPath` / `checkinStatusUrl`、`checkinClaimPath` / `checkinClaimUrl`、`checkinFormat`、`checkinStatusQuery`、`checkinClaimBody`、`preferredGroups`、`userAgent`、`requestHeaders`（仅保留安全的非认证头，过滤 `authorization`、`cookie`、`x-api-key`、`api-key`、`x-goog-api-key` 等）和 `modelsPath`。面板登录、邮箱密码登录和 API Key 直连都会应用同一套继承与覆盖规则。
+
+以下字段属于单个账号，绝不会复制给同站其他账号：`accessToken`、`refreshToken`、`expiresAt`、登录密码、`email` / `loginEmail` / `username` / `userId`、`apiKeys` / `apiKeyId` / `apiPlatform` / `key`、`modelRoutes`、`authMode` / `directKeyDigest` / `accountName`、`checkinCookie`（必须为每个账号单独填写）以及 `protocol`、`legacyGptMigration` 等账号级选择或标记。迁移旧前缀记录时源记录保留；只有目标 provider 下存在身份、站点和会话指纹都一致的规范副本时，才把冲突的源记录当作别名接受，否则授权会拒绝并提示重新加载。
 
 ## 自定义端点路径
 
@@ -56,6 +62,7 @@ magpie plugin login sub2api 3   # API Key 直连（面板外 Key，仅同源模�
 - `checkinStatusPath` / `checkinStatusUrl`：签到状态路径，默认 `/api/v1/redeem/checkin/status`。
 - `checkinClaimPath` / `checkinClaimUrl`：签到领取路径，默认 `/api/v1/redeem/checkin`。
 - `usageStatsPath` / `usageStatsUrl`：可选的累计/今日用量统计路径；读取 `total_actual_cost`、`today_actual_cost`、`today_requests`、`today_tokens`。
+- `modelsPath`：可选的模型发现路径；填同源根相对路径（如 `/service/v1/models`）或同源绝对 URL（如 `https://host/service/v1/models`）都按根相对语义解析，不会重复站点的基础路径；跨站 URL 在本地拒绝。
 - `checkinFormat`：迁移站点可设为 `panel`、`redeem`、`signin`、`custom`、`claim`、`perks` 或 `history`，分别解析对应站点的状态/领取响应；`history` 解析 `{ok, records:[{date, amount}]}` 台账（今日有记录即已签，按 UTC+8 日期判断），领取读 `{ok, amount}`；`none` 表示站点没有签到。
 - `preferredGroups`：可选，分组名或分组 ID 的数组（字符串或数字均可，如 `["公益", "稳定"]`、`[14, 8]`）；同名模型在多个分组都可用时按此顺序优先选 Key，未列出的分组排在后面。
 
@@ -89,7 +96,7 @@ provider id 首站仍是 `sub2api`，其他站点为 `sub2api-<站点 slug>`；�
 
 ## 已知限制：新增站点后的 provider 枚举
 
-Magpie 插件宿主在进程启动加载插件时（`host.js` 的 `init` → `loadPlugins`）枚举一次具名导出槽位，之后整个宿主进程生命周期内 `auths()`/`providers` 都使用这份固定的槽位表。插件新登录一个站点后，账号会按新的派生 provider ID 正确保存，但正在运行的宿主进程无法自行重新枚举槽位：
+Magpie 插件宿主在进程启动加载插件时（`host.js` 的 `init` → `loadPlugins`）枚举一次具名导出槽位，之后整个宿主进程生命周期内 `auths()`/`providers` 都使用这份固定的槽位表。插件新登录一个站点后，账号会按新的派生 provider ID 正确保存，但正在运行的宿主进程无法自行重新枚举槽位；**新增 provider 槽位只会在 Magpie daemon/宿主重载后出现**：
 
 - 旧宿主进程随后被 `auth` 事件触发的 `providers` 刷新仍只列出旧的槽位（例如仅有 add 槽位，甚至带着运行时改过的显示名）；`plugin-providers.json` 因此仍是旧的 provider 集合，直到宿主换新。
 - 钉住的宿主 `host.js` 的 `reload` RPC 只清账号缓存（`forgetAccount`），**不会**重新加载插件或重新枚举槽位；插件可用的 `client` 只有 `auth.set/remove/lock`、`tui.showToast`、`app.log`、`config.get`，没有可请求宿主重启/重载的受权入口。
