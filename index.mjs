@@ -399,41 +399,32 @@ function selectRouteForRequest(auth, apiId, npm) {
   return { keys: candidates, apiId, raw: apiId }
 }
 
-function bodyText(body) {
-  if (typeof body === "string") return body
-  if (body instanceof Uint8Array) return new TextDecoder().decode(body)
-  if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body))
-  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return body.get("model") ? JSON.stringify({ model: body.get("model") }) : undefined
-  if (body && typeof body === "object" && typeof body.text === "function") return body.text()
-  return undefined
+// Request and buffered response bytes must not carry metadata for a different entity.
+const ENTITY_HEADERS = ['content-length', 'transfer-encoding', 'content-encoding',
+  'content-md5', 'digest', 'content-digest', 'repr-digest', 'trailer']
+
+function removeEntityHeaders(headers) {
+  for (const name of ENTITY_HEADERS) headers.delete(name)
 }
 
-async function requestModelId(input, init) {
-  let text
+function parseModelBody(text) {
   try {
-    if (init && own(init, "body")) text = await bodyText(init.body)
-    else if (input instanceof Request && input.body) text = await input.clone().text()
-  } catch { return undefined }
-  if (typeof text !== "string" || !text) return undefined
-  if (text.length > 2 * 1024 * 1024) {
-    const match = /"model"\s*:\s*"([^"\\]{1,512})"/.exec(text)
-    return match ? match[1] : undefined
-  }
-  try {
-    const parsed = JSON.parse(text)
-    return isObject(parsed) && typeof parsed.model === "string" ? parsed.model : undefined
+    const body = JSON.parse(text)
+    return isObject(body) ? body : undefined
   } catch { return undefined }
 }
 
-function normalizeResponsesRequest(input) {
-  const request = input instanceof Request ? input : new Request(input)
-  if (!request.headers.get('content-type')?.includes('application/json')) return request
-  return request.clone().text().then((text) => {
-    let body
-    try { body = JSON.parse(text) } catch { return request }
-    if (!isObject(body) || !('input' in body) || !Array.isArray(body.input) || body.input.length === 0) return request
-    if ('previous_response_id' in body) delete body.previous_response_id
-    body.store = false
+function normalizeResponsesBody(body) {
+  if (!Array.isArray(body?.input) || body.input.length === 0) return false
+  const changed = body.store !== false || 'previous_response_id' in body
+  const { instructions, input } = body
+  delete body.previous_response_id
+  body.store = false
+  applyResponseRules(body)
+  return changed || input !== body.input || instructions !== body.instructions
+}
+
+function applyResponseRules(body) {
     if (typeof body.model === 'string' && body.model.startsWith('claude-')) {
       const identity = "You are Claude Code, Anthropic's official CLI for Claude."
       if (!JSON.stringify(body.instructions ?? '').includes(identity)) {
@@ -456,21 +447,16 @@ function normalizeResponsesRequest(input) {
         body.instructions = [body.instructions, ...system].filter(Boolean).join('\n\n')
       }
     }
-    return new Request(request, { body: JSON.stringify(body) })
-  })
 }
 
-async function rewriteModelBody(request, apiId, rawId) {
-  if (!apiId || !rawId || apiId === rawId) return request
-  let text
-  try { text = await request.clone().text() } catch { return request }
-  let parsed
-  try { parsed = JSON.parse(text) } catch { return request }
-  if (!isObject(parsed) || parsed.model !== apiId) return request
-  parsed.model = rawId
+// Internal test seam for the existing normalization rules.
+async function normalizeResponsesRequest(request) {
+  if (!request.headers.get('content-type')?.includes('application/json')) return request
+  const body = parseModelBody(await request.clone().text())
+  if (!normalizeResponsesBody(body)) return request
   const headers = new Headers(request.headers)
-  headers.delete("content-length")
-  return new Request(request, { body: JSON.stringify(parsed), headers })
+  removeEntityHeaders(headers)
+  return new Request(request, { body: JSON.stringify(body), headers })
 }
 
 function modelRequest(input, init = {}, site, key, auth) {
@@ -496,7 +482,8 @@ function modelRequest(input, init = {}, site, key, auth) {
       : new Request(url, init)
     const headers = new Headers(request.headers)
     for (const name of ["cookie", "x-api-key", "x-goog-api-key", "api-key", "proxy-authorization"]) headers.delete(name)
-    headers.set("authorization", `Bearer ${key}`)
+    if (key !== undefined) headers.set("authorization", `Bearer ${key}`)
+    else headers.delete("authorization")
     const userAgent = meta(auth, "userAgent")
     if (nonEmpty(userAgent)) headers.set("user-agent", userAgent)
     const extraHeaders = meta(auth, "requestHeaders")
@@ -521,56 +508,126 @@ function retryableResponse(response) {
   return RETRYABLE_STATUSES.has(response.status) || response.status >= 500
 }
 
-function bufferedRetryableResponse(response, text) {
-  const headers = new Headers(response.headers)
-  for (const name of ['content-encoding', 'content-length', 'content-md5', 'transfer-encoding']) headers.delete(name)
-  return new Response(text, { status: response.status, statusText: response.statusText, headers })
+const ERROR_BODY_LIMIT = 64 * 1024
+const ERROR_BODY_TIMEOUT_MS = 2_000
+
+function cancelBody(body, reason) {
+  try { void body?.cancel(reason).catch(() => {}) } catch {}
 }
 
-function keyedRequest(template, key) {
-  const headers = new Headers(template.headers)
-  headers.set("authorization", `Bearer ${key.key}`)
-  return new Request(template, { headers })
+async function readErrorResponse(response, signal) {
+  const headers = new Headers(response.headers)
+  removeEntityHeaders(headers)
+  const init = { status: response.status, statusText: response.statusText, headers }
+  if (response.body === null) return { response: new Response(null, init), readable: true }
+  let reader, timer, onAbort, completed = false
+  let code = 'sub2api_model_error_body_unreadable'
+  try {
+    signal.throwIfAborted()
+    reader = response.body.getReader()
+    const stopped = new Promise(resolve => {
+      onAbort = () => resolve(null)
+      signal.addEventListener('abort', onAbort, { once: true })
+      timer = setTimeout(() => { code = 'sub2api_model_error_body_timeout'; resolve(null) }, ERROR_BODY_TIMEOUT_MS)
+    })
+    const read = async () => {
+      let bytes, size = 0
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) return bytes?.subarray(0, size) ?? new Uint8Array()
+        if (value.byteLength > ERROR_BODY_LIMIT - size) {
+          code = 'sub2api_model_error_body_limit'
+          return null
+        }
+        bytes ??= new Uint8Array(ERROR_BODY_LIMIT)
+        bytes.set(value, size)
+        size += value.byteLength
+      }
+    }
+    const bytes = await Promise.race([stopped, read()])
+    signal.throwIfAborted()
+    if (bytes !== null) {
+      completed = true
+      return { response: new Response(bytes, init), readable: true }
+    }
+  } catch (error) {
+    signal.throwIfAborted()
+    if (error?.name === 'AbortError') throw error
+  } finally {
+    clearTimeout(timer)
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+    if (!completed) cancelBody(reader ?? response.body, signal.reason)
+    reader?.releaseLock()
+  }
+  headers.delete('content-type')
+  return { response: Response.json({ error: { type: 'upstream_error', code,
+    message: '无法读取完整的 Sub2API 错误响应' } }, init), readable: false }
 }
 
 async function runModelRequest({ input, init, site, auth }) {
-  const apiId = await requestModelId(input, init)
-  const npm = protocolFromUrl(input)
-  const selected = selectRouteForRequest(auth, apiId, npm)
-  if (selected.error) return selected.error
-  const candidates = Array.isArray(selected.keys) ? selected.keys : []
-  if (!candidates.length) return errorBody(401, "sub2api_model_key_missing", "Sub2API 模型 Key 缺失，请重新登录")
-  const built = modelRequest(input, init, site, candidates[0].key, auth)
+  // Strings from the host are already immutable. Keep them off the Request
+  // stream path so unchanged JSON isn't encoded and decoded merely to route it.
+  const direct = typeof init?.body === 'string' && !(input instanceof Request)
+  const requestInit = direct ? { ...init, body: null } : init
+  const built = modelRequest(input, requestInit, site, undefined, auth)
   if (built.error) return built.error
-  let template
+  const template = built.request
+  const signal = template.signal
+  signal.throwIfAborted()
+  let replay, parsed
+  const form = init?.body instanceof URLSearchParams ? init.body : null
   try {
-    template = await rewriteModelBody(built.request, selected.apiId, selected.raw)
-    template = await normalizeResponsesRequest(template)
+    if (direct) {
+      if (/^(GET|HEAD)$/.test(template.method)) throw new TypeError('Unexpected request body')
+      replay = init.body
+      parsed = parseModelBody(replay)
+    } else if (template.body) {
+      replay = await template.arrayBuffer()
+      if (!form) parsed = parseModelBody(new TextDecoder().decode(replay))
+    }
   } catch {
-    return errorBody(400, "sub2api_model_request_invalid", "模型请求构造失败")
+    signal.throwIfAborted()
+    return errorBody(400, 'sub2api_model_request_invalid', '模型请求构造失败')
   }
-  let lastResponse = null, lastError = null
+  signal.throwIfAborted()
+  const apiId = form?.get('model') || (typeof parsed?.model === 'string' ? parsed.model : undefined)
+  const selected = selectRouteForRequest(auth, apiId, protocolFromUrl(input))
+  if (selected.error) return selected.error
+  const candidates = selected.keys
+  let changed = Boolean(parsed && selected.raw && selected.raw !== apiId && parsed.model === apiId)
+  if (changed) parsed.model = selected.raw
+  const headers = new Headers(template.headers)
+  if (headers.get('content-type')?.includes('application/json') && normalizeResponsesBody(parsed)) changed = true
+  if (changed) {
+    replay = JSON.stringify(parsed)
+    removeEntityHeaders(headers)
+  }
+
+  let lastReadable, lastFallback
+  const transportFailure = () => errorBody(502, 'sub2api_model_upstream_error', '请求 Sub2API 模型接口失败')
   for (let i = 0; i < candidates.length; i++) {
-    const request = i === 0 ? template.clone() : keyedRequest(template.clone(), candidates[i])
+    signal.throwIfAborted()
+    headers.set('authorization', `Bearer ${candidates[i].key}`)
+    const request = new Request(template, { headers, ...(replay !== undefined && { body: replay }) })
     let response
     try {
       response = await fetch(request)
     } catch (error) {
-      if (request.signal?.aborted || error?.name === "AbortError") throw error
-      lastError = errorBody(502, "sub2api_model_upstream_error", "请求 Sub2API 模型接口失败")
+      signal.throwIfAborted()
+      if (error?.name === 'AbortError') throw error
       continue
     }
-    if (i + 1 < candidates.length && retryableResponse(response)) {
-      let text = null
-      try { text = await response.text() } catch {
-        try { await response.body?.cancel?.() } catch {}
-      }
-      if (text !== null) lastResponse = bufferedRetryableResponse(response, text)
-      continue
+    if (signal.aborted) {
+      cancelBody(response.body, signal.reason)
+      signal.throwIfAborted()
     }
-    return response
+    if (response.status < 400) return response
+    const { response: retained, readable } = await readErrorResponse(response, signal)
+    if (!retryableResponse(response)) return retained
+    if (readable) lastReadable = retained
+    else lastFallback = retained
   }
-  return lastResponse ?? lastError ?? errorBody(502, "sub2api_model_upstream_error", "请求 Sub2API 模型接口失败")
+  return lastReadable ?? lastFallback ?? transportFailure()
 }
 
 async function discoverModelSources(site, keys, protocol, opts = {}) {
@@ -758,14 +815,16 @@ function siteSlug(site) {
   }
 }
 
-function derivedProviderId(site, used = new Set(), preferred) {
-  if (typeof preferred === "string" && PROVIDER_RE.test(preferred) && preferred.startsWith(`${ID}-`) &&
-      preferred !== `${ID}-add` && !used.has(preferred)) return preferred
+function derivedProviderId(site, used) {
   const base = `${ID}-${siteSlug(site)}`.slice(0, 64)
   const digest = createHash("sha256").update(normalizeSite(site)).digest("hex").slice(0, 8)
   let candidate = base
   if (used.has(candidate) || candidate === `${ID}-add` || candidate === ID) candidate = `${base.slice(0, 55)}-${digest}`
-  return candidate.slice(0, 64)
+  for (let n = 2; used.has(candidate); n++) {
+    const suffix = `-${digest}-${n}`
+    candidate = base.slice(0, 64 - suffix.length) + suffix
+  }
+  return candidate
 }
 
 // The repository used to be named magpie-sub2api-at: plugin-providers.json

@@ -910,7 +910,7 @@ test('failover keeps an earlier readable retryable response when a later body ca
     }
   };
   const loader = await value.auth.loader(async () => auth);
-  const unreadable = { status: 503, statusText: 'Service Unavailable', headers: new Headers(), text: async () => { throw new Error('body unavailable'); } };
+  const unreadable = new Response(new ReadableStream({ start(stream) { stream.error(new Error('body unavailable')); } }), { status: 503 });
   const q = mockFetch(new Response('rate limited', { status: 429 }), unreadable, new TypeError('network down'));
   try {
     const result = await loader.fetch(new Request(`${SITE}/v1/responses`, {
