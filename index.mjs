@@ -833,40 +833,34 @@ function derivedProviderId(site, used) {
 const OWN_PLUGIN_SPEC = /^github:wyf9661\/magpie-sub2api(?:-at)?(?:#[A-Za-z0-9._/-]+)?$/i
 const ownPluginSpec = (spec) => OWN_PLUGIN_SPEC.test(String(spec ?? ""))
 
-async function externalProviderIds(directory) {
+async function registryDocument(directory, name) {
+  try {
+    const doc = JSON.parse(await readFile(join(directory, name), 'utf8'))
+    if (isObject(doc) || (name !== 'plugin-auth.json' && Array.isArray(doc))) return doc
+  } catch (error) {
+    if (error?.code === 'ENOENT') return {}
+  }
+  throw new ApiError('invalid_registry', `Cannot read ${name} safely.`)
+}
+
+function registryIds(records, consume) {
+  if (!Array.isArray(records) && !isObject(records)) throw new ApiError('invalid_registry', 'Invalid provider registry.')
+  for (const [mapKey, item] of Object.entries(records)) {
+    const ids = [item?.id, item?.provider]
+    if (!Array.isArray(records)) ids.push(mapKey)
+    for (const id of ids) if (nonEmpty(id)) consume(id, item)
+  }
+}
+
+function externalProviderIds(plugins, config) {
   const own = new Set([ID, `${ID}-add`])
   const foreign = new Set()
-  const readDoc = async name => {
-    try {
-      const parsed = JSON.parse(await readFile(join(directory, name), "utf8"))
-      if (Array.isArray(parsed)) return parsed
-      if (!isObject(parsed)) return []
-      if (Array.isArray(parsed.providers)) return parsed.providers
-      if (isObject(parsed.providers)) return Object.values(parsed.providers)
-      return Object.values(parsed)
-    } catch { return [] }
-  }
-  const pluginItems = await readDoc("plugin-providers.json")
-  for (const item of pluginItems) {
-    if (!item || typeof item !== "object") continue
-    const ownItem = ownPluginSpec(item.spec)
-    if (ownItem) {
-      if (typeof item.id === "string") own.add(item.id)
-    } else {
-      if (typeof item.id === "string") foreign.add(item.id)
-      if (typeof item.provider === "string") foreign.add(item.provider)
-    }
-  }
-  const providers = await readDoc("providers.json")
-  for (const item of providers) {
-    if (item && typeof item.id === "string" && !own.has(item.id)) foreign.add(item.id)
-  }
-  try {
-    const parsed = JSON.parse(await readFile(join(directory, "providers.json"), "utf8"))
-    const groups = Array.isArray(parsed?.groups) ? parsed.groups
-      : isObject(parsed?.groups) ? Object.values(parsed.groups) : []
-    for (const item of groups) if (item && typeof item.id === "string") foreign.add(item.id)
-  } catch {}
+  registryIds(plugins.providers ?? plugins, (id, item) => {
+    if (ownPluginSpec(item?.spec)) own.add(id)
+    else foreign.add(id)
+  })
+  registryIds(config.providers ?? config, id => { if (!own.has(id)) foreign.add(id) })
+  registryIds(config.groups ?? [], id => foreign.add(id))
   return foreign
 }
 
@@ -874,13 +868,6 @@ function authSite(record) {
   const value = meta(record, "site")
   if (!nonEmpty(value)) return ""
   try { return normalizeSite(value) } catch { return "" }
-}
-
-async function readPluginAuth(directory) {
-  try {
-    const parsed = JSON.parse(await readFile(join(directory, "plugin-auth.json"), "utf8"))
-    return isObject(parsed) ? parsed : {}
-  } catch { return {} }
 }
 
 async function providerKeptModelIds(directory, providerId) {
@@ -920,12 +907,25 @@ function nextSiteProviderId(used) {
   return ""
 }
 
+// Magpie creates one input per load and awaits each named export in turn.
+// Scope by that object, never the directory: reloads must see the latest file.
+const hostRegistrySnapshots = new WeakMap()
+function siteRegistryForHost(input) {
+  if (!hostRegistrySnapshots.has(input)) hostRegistrySnapshots.set(input, siteRegistry(input.directory))
+  return hostRegistrySnapshots.get(input)
+}
+
 async function siteRegistry(directory) {
-  const all = await readPluginAuth(directory)
+  const [all, plugins, config] = await Promise.all(['plugin-auth.json', 'plugin-providers.json', 'providers.json']
+    .map(name => registryDocument(directory, name)))
+  const external = externalProviderIds(plugins, config)
   const groups = new Map()
   for (const [key, record] of Object.entries(all)) {
     const site = authSite(record)
-    if (!site || !isSub2ApiAuthKey(key, record)) continue
+    if (!site || !isSub2ApiAuthKey(key, record)) {
+      external.add(key.split('#', 1)[0])
+      continue
+    }
     const group = groups.get(site) ?? { site, records: [] }
     group.records.push({ key, record })
     groups.set(site, group)
@@ -935,26 +935,28 @@ async function siteRegistry(directory) {
     const bb = b.records.some((item) => item.key === ID) ? 0 : 1
     return aa - bb || a.site.localeCompare(b.site)
   })
-  const external = await externalProviderIds(directory)
+  // Reserve established identities first. A new site can sort before a
+  // persisted one and may share its slug, or even its hash suffix.
   const used = new Set(external)
-  const entries = []
+  const assigned = new Map()
   for (const group of ordered) {
-    let providerId = preferredProviderId(group)
-    if (!providerId || providerId === `${ID}-add` || used.has(providerId)) {
-      const preferred = providerId === `${ID}-add` || external.has(providerId) ? undefined : providerId
-      if (group.records.some((item) => item.key === ID) && !used.has(ID)) providerId = ID
-      else providerId = derivedProviderId(group.site, used, preferred)
-    }
-    if (!providerId) break
+    const id = preferredProviderId(group)
+    if (!id || used.has(id)) continue
+    assigned.set(group, id)
+    used.add(id)
+  }
+  const entries = ordered.map(group => {
+    const providerId = assigned.get(group) ?? derivedProviderId(group.site, used)
     used.add(providerId)
-    entries.push({ providerId, site: group.site, records: group.records })
+    return { providerId, ...group }
+  })
+  const fixed = entries.slice()
+  if (entries.length < MAX_SITE_SLOTS) {
+    const preferred = !entries.length && !used.has(ID) ? ID : `${ID}-add`
+    const providerId = used.has(preferred) ? nextSiteProviderId(used) : preferred
+    if (providerId) entries.push({ providerId, site: '', records: [], isAddSite: true })
   }
-  if (!entries.length) entries.push({ providerId: ID, site: "", records: [], isAddSite: true })
-  else if (entries.length < MAX_SITE_SLOTS) {
-    const addProviderId = used.has("sub2api-add") ? nextSiteProviderId(used) : "sub2api-add"
-    if (addProviderId) entries.push({ providerId: addProviderId, site: "", records: [], isAddSite: true })
-  }
-  return entries.map((entry) => ({ ...entry, all: entries.filter((item) => !item.isAddSite) }))
+  return entries.map(entry => ({ ...entry, all: fixed }))
 }
 
 async function siteAtSlot(directory, slot) {
@@ -965,20 +967,33 @@ async function siteAtSlot(directory, slot) {
   return (await siteRegistry(directory))[Number(slot)] ?? null
 }
 
-async function migrateLegacySiteAuth(input, entry) {
-  if (!entry?.records?.length || typeof input?.client?.auth?.set !== "function") return
-  for (const { key: sourceKey, record } of entry.records) {
-    const sourceProvider = String(sourceKey).split("#", 1)[0]
-    const suffix = sourceKey.startsWith(`${sourceProvider}#`) ? sourceKey.slice(sourceProvider.length) : ""
-    const targetKey = `${entry.providerId}${suffix}`
-    const existingMetadata = isObject(record.metadata) ? record.metadata : {}
-    if (sourceKey === targetKey && existingMetadata.providerId === entry.providerId) continue
-    const body = { ...record, metadata: { ...existingMetadata, providerId: entry.providerId } }
-    try {
-      await input.client.auth.set({ path: { id: targetKey }, body })
-      if (sourceKey !== targetKey) await input.client.auth.remove?.({ path: { id: sourceKey } })
-    } catch {}
-  }
+// The existing temporary add slot is promoted on reload. Never rewrite a
+// canonical record or migrate user accounts on the strength of a load snapshot.
+async function finishAddSlot(input, entry) {
+  const client = input?.client?.auth
+  if (!client || entry.records.length !== 1) return
+  const [{ key, record }] = entry.records
+  if (key !== `${ID}-add` || entry.providerId === key) return
+  const path = { id: key }
+  const target = { id: entry.providerId }
+  const same = current => JSON.stringify(current) === JSON.stringify(record)
+  await client.lock({ path }, async current => {
+    if (!same(current)) return
+    await client.lock({ path: target }, async occupied => {
+      if (occupied !== undefined) return
+      const latest = (await siteRegistry(input.directory)).find(item => item.site === entry.site)
+      if (latest?.providerId !== entry.providerId || latest.records.length !== 1 ||
+          latest.records[0].key !== key || !same(latest.records[0].record)) return
+      const body = { ...current, metadata: { ...current.metadata, providerId: entry.providerId } }
+      await client.set({ path: target, body })
+      await client.lock({ path: target }, async saved => {
+        if (JSON.stringify(saved) !== JSON.stringify(body)) return
+        await client.lock({ path }, async source => {
+          if (same(source)) await client.remove({ path })
+        })
+      })
+    })
+  })
 }
 
 function entrySiteName(entry) {
@@ -997,20 +1012,45 @@ function resolveSiteForSlot(value, fixedSite, providerId, registry) {
 
 async function server(input, options = {}, slot = 0) {
   const directory = typeof input?.directory === "string" && input.directory ? input.directory : ""
-  const registryEntries = directory ? await siteRegistry(directory) : [{ providerId: ID, site: "", records: [], isAddSite: true, all: [] }]
+  const registryEntries = directory ? await siteRegistryForHost(input) : [{ providerId: ID, site: "", records: [], isAddSite: true, all: [] }]
   const entry = registryEntries[Number(slot)]
   if (!entry) return {}
-  await migrateLegacySiteAuth(input, entry)
+  await finishAddSlot(input, entry)
   const syncFlights = new Map()
   const providerId = entry.providerId
   const fixedSite = entry.site
+  const matchesSlot = auth => (!fixedSite || authSite(auth) === fixedSite) &&
+    (!meta(auth, 'providerId') || meta(auth, 'providerId') === providerId)
   const fixedSiteName = entrySiteName(entry)
   let runtimeProvider = null
   const registry = entry.all ?? registryEntries.filter((item) => !item.isAddSite)
   const promptsForSite = (prompts) => fixedSite ? prompts.filter((prompt) => prompt.key !== "site") : prompts
-  const resolveSite = (value) => resolveSiteForSlot(value, fixedSite, providerId, registry)
-  const setRuntimeProviderName = (site, siteName) => {
-    if (runtimeProvider && site) runtimeProvider.name = siteLabel(site, siteName)
+  let signingIn = false
+  const conflict = () => new ApiError('site_changed', 'Sub2API 站点或账号已更改，请重新加载后再试。')
+  const currentSlot = async site => {
+    if (!directory) return entry
+    const latest = await siteRegistry(directory)
+    const current = latest.find(item => item.providerId === providerId)
+    if (!current || current.site !== fixedSite || current.records.length > 1 ||
+        current.records.some(({ key }) => key.split('#', 1)[0] !== providerId)) throw conflict()
+    if (!fixedSite && latest.some(item => item.site === site || item.records.some(({ key }) =>
+      key.split('#', 1)[0] === providerId))) throw conflict()
+    return current
+  }
+  const beginSignIn = async value => {
+    const site = resolveSiteForSlot(value, fixedSite, providerId, registry)
+    const current = await currentSlot(site)
+    return { site, before: JSON.stringify(current.records), name: entrySiteName(current) }
+  }
+  const completeSignIn = async (start, auth, protocol, signal) => {
+    const result = await authorizeUse(start.site, auth, protocol, { signal })
+    const current = await currentSlot(start.site)
+    if (JSON.stringify(current.records) !== start.before) throw conflict()
+    signal?.throwIfAborted()
+    if (!fixedSite) result.provider = providerId
+    if (fixedSite) result.metadata.providerId = providerId
+    if (runtimeProvider) runtimeProvider.name = siteLabel(start.site, result.metadata.siteName)
+    return result
   }
   return {
     config(config) {
@@ -1046,8 +1086,12 @@ async function server(input, options = {}, slot = 0) {
             return null
           },
           async authorize(inputs, { signal } = {}) {
+            if (signingIn) return { type: 'failed', error: conflict().message }
+            signingIn = true
             try {
-              const site = resolveSite(inputs?.site)
+              inputs = structuredClone(inputs)
+              const start = await beginSignIn(inputs?.site)
+              const { site } = start
               const siteName = String(inputs?.siteName ?? "").trim()
               if (siteName.length > 120 || /[\u0000-\u001f\u007f]/.test(siteName)) {
                 throw new ApiError("invalid_input", "站点名称无效。", { reason: "invalid_input" })
@@ -1055,14 +1099,13 @@ async function server(input, options = {}, slot = 0) {
               if (operationChoice(inputs?.operation) !== "read") return { type: "failed", error: "Only read-only API key synchronization is supported." }
               const protocol = protocolChoice(inputs?.protocol)
               const auth = await login(site, inputs?.email, inputs?.password, { signal })
-              const chosenName = siteName || fixedSiteName
+              const chosenName = siteName || start.name
               if (chosenName) auth.metadata.siteName = chosenName
               else delete auth.metadata.siteName
-              setRuntimeProviderName(site, chosenName)
-              return await authorizeForSite(site, auth, protocol, { signal }, fixedSite, providerId)
+              return await completeSignIn(start, auth, protocol, signal)
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
-            }
+            } finally { signingIn = false }
           },
         },
         {
@@ -1084,8 +1127,12 @@ async function server(input, options = {}, slot = 0) {
             return null
           },
           async authorize(inputs, { signal } = {}) {
+            if (signingIn) return { type: 'failed', error: conflict().message }
+            signingIn = true
             try {
-              const site = resolveSite(inputs?.site)
+              inputs = structuredClone(inputs)
+              const start = await beginSignIn(inputs?.site)
+              const { site } = start
               const accessToken = String(inputs?.accessToken ?? "").trim()
               if (!accessToken) throw new ApiError("invalid_input", "Access token is required.", { reason: "invalid_input" })
               const refreshToken = String(inputs?.refreshToken ?? "").trim()
@@ -1115,20 +1162,20 @@ async function server(input, options = {}, slot = 0) {
               if (siteName.length > 120 || /[\u0000-\u001f\u007f]/.test(siteName)) {
                 throw new ApiError("invalid_input", "站点名称无效。", { reason: "invalid_input" })
               }
-              const chosenName = siteName || fixedSiteName
+              const chosenName = siteName || start.name
               if (chosenName) auth.metadata.siteName = chosenName
               else delete auth.metadata.siteName
-              setRuntimeProviderName(site, chosenName)
-              return await authorizeForSite(site, auth, protocolChoice(inputs?.protocol), { signal }, fixedSite, providerId)
+              return await completeSignIn(start, auth, protocolChoice(inputs?.protocol), signal)
             } catch (error) {
               return { type: "failed", error: safeMessage(error) }
-            }
+            } finally { signingIn = false }
           },
         },
       ],
 
       async loader(getAuth) {
-        const initial = await getAuth()
+        const record = await getAuth()
+        const initial = matchesSlot(record) ? record : null
         let baseURL = ""
         try { baseURL = apiBase(siteOf(initial)) } catch {}
         const initialKey = savedApiKeys(initial)[0]?.key ?? ""
@@ -1137,6 +1184,7 @@ async function server(input, options = {}, slot = 0) {
           apiKey: initialKey,
           async fetch(input, init = {}) {
             const auth = await getAuth()
+            if (!matchesSlot(auth)) return badTarget()
             const site = siteOf(auth)
             if (!site) return badTarget("sub2api_site_missing", "Sub2API 站点缺失，请重新登录")
             return runModelRequest({ input, init, site, auth })
@@ -1146,6 +1194,7 @@ async function server(input, options = {}, slot = 0) {
 
       async usage(getAuth, provider, { signal } = {}) {
         const auth = await getAuth()
+        if (!matchesSlot(auth)) return { error: conflict().message, windows: [] }
         return usageOnce(auth, {
           signal, provider,
           save: async (updated) => {
@@ -1156,6 +1205,7 @@ async function server(input, options = {}, slot = 0) {
 
       async checkin(getAuth, _provider, { signal } = {}) {
         const auth = await getAuth()
+        if (!matchesSlot(auth)) return { outcome: 'failed', message: conflict().message }
         return checkinOnce(auth, {
           signal,
           save: async (updated) => {
@@ -1168,7 +1218,7 @@ async function server(input, options = {}, slot = 0) {
     provider: {
       id: providerId,
       async models(provider, { auth, signal } = {}) {
-        if (!auth) return {}
+        if (!auth || !matchesSlot(auth)) return {}
         const site = siteOf(auth), protocol = protocolChoice(meta(auth, "protocol"))
         if (!site) throw new Error("Sub2API 站点缺失，请重新登录")
         let keys = savedApiKeys(auth), effectiveAuth = auth
@@ -1205,15 +1255,6 @@ async function server(input, options = {}, slot = 0) {
       },
     },
   }
-}
-
-async function authorizeForSite(site, auth, protocol, opts, fixedSite, currentProviderId) {
-  const result = await authorizeUse(site, auth, protocol, opts)
-  // The host has already loaded the bounded slot hooks. Save a newly added
-  // site under the currently loaded add-site hook; after the next host reload,
-  // siteRegistry gives it a stable site-specific provider ID.
-  if (!fixedSite) result.provider = currentProviderId
-  return result
 }
 
 export default async function Sub2APIPlugin(input, options) {
