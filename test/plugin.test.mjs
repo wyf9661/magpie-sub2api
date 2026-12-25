@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import * as pluginModule from '../index.mjs';
 import { _internal as pluginInternals } from '../index.mjs';
 import { MODEL_DEFAULTS } from '../models.mjs';
@@ -153,6 +154,25 @@ test('auth method is read-only and has no auth.models hook', async () => {
   assert.equal(typeof method.ask, 'function');
   assert.equal(value.auth.models, undefined);
   assert.equal(typeof value.provider.models, 'function');
+});
+
+test('direct API key sign-in stores one key and never probes panel or check-in endpoints', async () => {
+  const { value } = await hooks();
+  const method = value.auth.methods.find(item => item.label === 'API Key 直连');
+  assert.ok(method);
+  const secret = 'sk-direct-fixture-secret';
+  const q = mockFetch(list([{ id: 'direct-model', name: 'Direct Model' }]));
+  try {
+    const result = await method.authorize({ site: SITE, apiKey: secret, accountName: 'Direct A', protocol: 'responses' });
+    assert.equal(result.type, 'success');
+    assert.equal(result.key, secret);
+    assert.equal(result.metadata.accountName, 'Direct A');
+    assert.equal(result.metadata.authMode, 'api-key');
+    assert.equal(JSON.stringify(result.metadata).includes(secret), false);
+    assert.deepEqual(q.calls.map(call => new URL(String(call.input)).pathname), ['/v1/models']);
+    assert.deepEqual(await value.auth.usage(async () => result, {}, {}), { user: 'Direct A', plan: 'API Key 直连', balance: 'N/A', windows: [] });
+    assert.equal((await value.auth.checkin(async () => result, {}, {})).outcome, 'ineligible');
+  } finally { q.restore(); }
 });
 
 test('auth method asks for the site display name and preserves it through provider config', async () => {
@@ -970,5 +990,147 @@ test('merged model limits stay within the smallest window across groups', async 
   try {
     const models = await value.provider.models({}, { auth });
     assert.equal(models['shared-model'].limit.context, 128000);
+  } finally { q.restore(); }
+});
+
+test('direct sign-in uses a configurable same-origin model path and keeps panel secrets out', async () => {
+  const { value } = await hooks();
+  const method = value.auth.methods.find((item) => item.label === 'API Key 直连');
+  assert.equal(method.keyless, true);
+  assert.deepEqual(method.prompts.filter((p) => p.key !== 'site').map((p) => p.key),
+    ['siteName', 'apiKey', 'accountName', 'protocol', 'modelsPath']);
+  const q = mockFetch(list([{ id: 'm-one' }, { id: 'm-two' }]));
+  try {
+    const result = await method.authorize({
+      site: SITE, apiKey: 'direct-key-one', accountName: '', protocol: 'responses', modelsPath: '/custom/models',
+    });
+    assert.equal(result.type, 'success');
+    assert.equal(result.metadata.modelsPath, '/custom/models');
+    assert.equal(result.metadata.apiKeyId, 'active');
+    assert.equal(result.metadata.authMode, 'api-key');
+    for (const field of ['accessToken', 'refreshToken', 'password']) assert.equal(result.metadata[field], undefined);
+    assert.deepEqual(q.calls.map((call) => new URL(String(call.input)).pathname), ['/custom/models']);
+    assert.equal(JSON.stringify(result.metadata).includes('direct-key-one'), false);
+  } finally { q.restore(); }
+
+  const bad = mockFetch();
+  try {
+    const rejected = await method.authorize({ site: SITE, apiKey: 'direct-key-one', protocol: 'responses', modelsPath: 'https://evil.example.test/models' });
+    assert.equal(rejected.type, 'failed');
+    assert.equal(bad.calls.length, 0);
+  } finally { bad.restore(); }
+});
+
+test('direct-only accounts answer usage and check-in locally with no network or refresh', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: 'direct-key-one',
+    metadata: {
+      site: SITE, providerId: ID, authMode: 'api-key', apiKeyId: 'active', protocol: 'responses',
+      directKeyDigest: createHash('sha256').update('direct-key-one').digest('hex'),
+      modelRoutes: { 'm-one': { id: 'm-one', npm: '@ai-sdk/openai', keys: ['active'] } },
+    },
+  };
+  const q = mockFetch(new Response('must not be called', { status: 500 }));
+  try {
+    assert.deepEqual(await value.auth.usage(async () => auth, {}, {}),
+      { user: 'API Key 直连', plan: 'API Key 直连', balance: 'N/A', windows: [] });
+    const checked = await value.auth.checkin(async () => auth, {}, {});
+    assert.equal(checked.outcome, 'ineligible');
+    assert.equal(q.calls.length, 0);
+  } finally { q.restore(); }
+});
+
+test('a final direct-key 401 is not retried as a panel refresh and carries no sign-in header', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: 'direct-key-one',
+    metadata: {
+      site: SITE, providerId: ID, authMode: 'api-key', apiKeyId: 'active', protocol: 'responses',
+      directKeyDigest: createHash('sha256').update('direct-key-one').digest('hex'),
+      apiKeys: [{ id: 'active', key: 'direct-key-one', usable: true, unlimited: true, remaining: 0, active: true }],
+      modelRoutes: { 'm-one': { id: 'm-one', npm: '@ai-sdk/openai', keys: ['active'] } },
+    },
+  };
+  const q = mockFetch(new Response('denied', { status: 401 }));
+  try {
+    const loader = await value.auth.loader(async () => auth);
+    const response = await loader.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm-one', input: 'x' }),
+    }));
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get('x-magpie-sign-in'), null);
+    assert.equal(q.calls.filter((call) => String(call.input).includes('/auth/refresh')).length, 0);
+    assert.equal(q.calls.filter((call) => String(call.input).includes('/api/v1/keys')).length, 0);
+  } finally { q.restore(); }
+});
+
+test('a final model-key 401 for a panel account is marked kept, not a whole-login expiry', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: 'panel-model-key',
+    metadata: {
+      site: SITE, providerId: ID, protocol: 'responses', accessToken: 'panel-access', refreshToken: 'panel-refresh',
+      apiKeys: [{ id: 1, key: 'panel-model-key', usable: true, unlimited: true, remaining: 0, active: true, platform: 'openai' }],
+    },
+  };
+  const q = mockFetch(new Response('denied', { status: 401 }));
+  try {
+    const loader = await value.auth.loader(async () => auth);
+    const response = await loader.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm-one', input: 'x' }),
+    }));
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get('x-magpie-sign-in'), 'kept');
+  } finally { q.restore(); }
+});
+
+test('same() keeps direct keys, same-label keys and panel users distinct at one site', async () => {
+  const { value } = await hooks();
+  const digest = (key) => createHash('sha256').update(key).digest('hex');
+  const direct = (key, label) => ({ type: 'api', key, metadata: {
+    site: SITE, providerId: ID, authMode: 'api-key', directKeyDigest: digest(key), accountName: label } });
+  const panel = (uid, email) => ({ type: 'api', key: `model-${uid}`, metadata: {
+    site: SITE, providerId: ID, userId: uid, loginEmail: email, email: `${email} · ${SITE}` } });
+  const same = value.auth.same;
+  assert.equal(same(direct('key-a', 'Same label'), direct('key-b', 'Same label')), false);
+  assert.equal(same(direct('key-a', 'Same label'), direct('key-a', 'Same label')), true);
+  assert.equal(same(direct('key-a', 'Same label'), panel(1, 'one@example.test')), false);
+  assert.equal(same(panel(1, 'one@example.test'), panel(2, 'two@example.test')), false);
+  assert.equal(same(panel(1, 'one@example.test'), panel(1, 'one@example.test')), true);
+  assert.equal(same(panel(1, 'one@example.test'), { type: 'api', key: 'legacy', metadata: {
+    site: SITE, engine: 'old', email: `one@example.test · ${SITE}` } }), true);
+  assert.equal(same(panel(1, 'one@example.test'), panel(2, 'one@example.test')), false);
+  assert.equal(same(direct('key-a', 'x'), { ...direct('key-a', 'x'), metadata: { ...direct('key-a', 'x').metadata, site: 'https://other.example.test' } }), false);
+});
+
+test('per-account route caches stay isolated for two users of one site', async () => {
+  const { value } = await hooks();
+  const panel = (id, key, email) => ({ type: 'api', key, metadata: {
+    site: SITE, providerId: ID, protocol: 'auto', apiKeyId: id, loginEmail: email, email: `${email} · ${SITE}`,
+    apiKeys: [{ id, key, usable: true, unlimited: true, remaining: 0, active: true, platform: 'openai', groupId: 1 }],
+  } });
+  const one = panel(11, 'key-eleven', 'one@example.test');
+  const two = panel(22, 'key-twenty-two', 'two@example.test');
+  const q = mockFetch(
+    list([{ id: 'shared-model', name: 'Shared' }]),
+    list([{ id: 'shared-model', name: 'Shared' }]),
+    new Response('one'),
+    new Response('two'),
+  );
+  try {
+    assert.ok((await value.provider.models({}, { auth: one }))['shared-model']);
+    assert.ok((await value.provider.models({}, { auth: two }))['shared-model']);
+    const loaderOne = await value.auth.loader(async () => one);
+    const loaderTwo = await value.auth.loader(async () => two);
+    assert.equal(await (await loaderOne.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', body: JSON.stringify({ model: 'shared-model', input: 'x' }) }))).text(), 'one');
+    assert.equal(await (await loaderTwo.fetch(new Request(`${SITE}/v1/responses`, {
+      method: 'POST', body: JSON.stringify({ model: 'shared-model', input: 'x' }) }))).text(), 'two');
+    const calls = q.calls.filter((call) => call.input instanceof Request);
+    assert.equal(calls[0].input.headers.get('authorization'), 'Bearer key-eleven');
+    assert.equal(calls[1].input.headers.get('authorization'), 'Bearer key-twenty-two');
   } finally { q.restore(); }
 });

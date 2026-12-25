@@ -47,18 +47,53 @@ const rpcHost = async () => {
 }
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 const sent = []
+const hits = []
 const modelKeys = [1, 2].map(id => ({ id, key: `test-model-key-${id}`, status: 'active', quota: 0,
   quota_used: 0, group: { id, name: `Group ${id}`, platform: 'openai' } }))
+const users = {
+  'local@example.test': { id: 1, password: 'pw-local' },
+  'second@example.test': { id: 2, password: 'pw-second' },
+  'third@example.test': { id: 3, password: 'pw-third' },
+}
+const tokens = new Map([['test-current', 'local@example.test'], ['test-extra', 'third@example.test']])
+const panelKeys = new Map([
+  ['local@example.test', modelKeys],
+  ['second@example.test', [{ id: 21, key: 'panel-two-key', status: 'active', quota: 0, quota_used: 0,
+    group: { id: 2, name: 'Group 2', platform: 'openai' } }]],
+  ['third@example.test', modelKeys],
+])
 const bytes = 'data: {"delta":"offline"}\n\n'
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname
+  const auth = String(req.headers.authorization ?? '')
+  hits.push({ path, auth })
   const json = data => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ code: 0, data })) }
-  if (path.endsWith('/auth/me')) return json({ email: 'local@example.test', balance: 5 })
+  const emailOf = () => tokens.get(auth.replace(/^Bearer /, '')) ?? ''
+  if (path === '/api/v1/auth/login' && req.method === 'POST') {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+    const user = users[body.email]
+    if (!user || body.password !== user.password) { res.statusCode = 401; return res.end('denied') }
+    const local = body.email.split('@')[0]
+    const token = `access-${local}`
+    tokens.set(token, body.email)
+    return json({ access_token: token, refresh_token: `refresh-${local}`, expires_in: 3600,
+      user: { id: user.id, email: body.email, username: local } })
+  }
+  if (path.endsWith('/auth/me')) {
+    const email = emailOf() || 'local@example.test'
+    return json({ id: users[email]?.id ?? 1, email, balance: 5 })
+  }
   if (path.endsWith('/checkin/status')) return json({ enabled: true, checked_in_today: true, reward_min: 0, reward_max: 1 })
-  if (path.endsWith('/keys')) return json({ items: modelKeys, total: 2, pages: 1, page: 1, page_size: 100 })
+  if (path.endsWith('/keys')) {
+    const items = panelKeys.get(emailOf() || 'local@example.test') ?? modelKeys
+    return json({ items, total: items.length, pages: 1, page: 1, page_size: 100 })
+  }
   if (path.endsWith('/models')) {
     res.setHeader('content-type', 'application/json')
-    return res.end(JSON.stringify({ object: 'list', data: [{ id: 'fixture-model' }] }))
+    const items = auth.includes('direct-key-') ? [{ id: 'direct-model' }] : [{ id: 'fixture-model' }]
+    return res.end(JSON.stringify({ object: 'list', data: items }))
   }
   if (path.endsWith('/responses')) {
     const chunks = []
@@ -83,6 +118,15 @@ const auth = { type: 'api', key: modelKeys[0].key, metadata: {
   accessToken: 'test-current', apiKeyId: 1,
   apiKeys: modelKeys.map(({ id, key }) => ({ id, key, groupId: id, groupName: `Group ${id}`,
     platform: 'openai', unlimited: true, remaining: 0, ...(id === 1 ? { active: true } : {}) })) } }
+const fetchBody = (model) => JSON.stringify({ model, input: 'offline' })
+const fetchEvents = async (hostRpc, accountKey, model) => {
+  const body = fetchBody(model)
+  const events = []
+  await hostRpc.rpc('fetch', { provider, account: accountKey, npm: '@ai-sdk/openai', model,
+    url: site + '/v1/responses', method: 'POST', headers: { 'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(body)) }, body: Buffer.from(body).toString('base64') }, event => events.push(event))
+  return events
+}
 try {
   await writeFile(authPath, JSON.stringify({ [account]: auth }))
   const [a, b] = await Promise.all([rpcHost(), rpcHost()])
@@ -114,10 +158,21 @@ try {
     assert.equal(JSON.parse(s.body).previous_response_id, undefined)
   }
   console.log('Two hosts: scoped account, usage, checkin, catalog, 503 replay and SSE verified')
+
+  // Adding a site from the add slot saves the account under the new site's
+  // own provider id. The host that was loaded before the site existed keeps
+  // its old slot set (its `providers` answer cannot see the new id), and the
+  // host's `reload` only forgets account caches. A fresh host load sees it.
   const add = await a.rpc('apiKey', { provider: 'sub2api-add', method: 1,
     inputs: { site: site + '/extra', accessToken: 'test-extra', protocol: 'responses', siteName: 'Extra site' } })
   assert.equal(add.ok, true)
-  assert.equal((await readAuth())['sub2api-add'].metadata.site, site + '/extra')
+  const afterAdd = await readAuth()
+  assert.equal(afterAdd['sub2api-add'], undefined)
+  const stale = await a.rpc('providers', {})
+  assert.equal(stale.some(row => row.id !== provider && row.id !== 'sub2api-add'), false)
+  await a.rpc('reload', {})
+  const stillStale = await a.rpc('providers', {})
+  assert.equal(stillStale.some(row => row.id !== provider && row.id !== 'sub2api-add'), false)
   const reloaded = await rpcHost()
   assert.equal(reloaded.ids.length, 3)
   const stable = reloaded.ids.find(id => id !== provider && id !== 'sub2api-add')
@@ -125,7 +180,112 @@ try {
   assert.equal(latest[stable].metadata.site, site + '/extra')
   assert.equal(latest['sub2api-add'], undefined)
   assert.equal(latest[account].metadata.accessToken, 'test-current')
-  console.log('RPC apiKey and fresh host: registered extra site, original account intact')
+  console.log('RPC apiKey and fresh host: registered extra site, original account intact; old host stays stale until reload')
+
+  // One site, many accounts: two panel users, two direct keys and a mix all
+  // join the same provider id. Same label with different keys stays two
+  // accounts; the identical key or user again updates that account in place.
+  assert.deepEqual(reloaded.ids, [provider, stable, 'sub2api-add'])
+  const panel = (email, password) => ({ site, siteName: '', email, password, operation: 'read', protocol: 'responses' })
+  const second = await reloaded.rpc('apiKey', { provider: 'sub2api-add', method: 0, inputs: panel('second@example.test', 'pw-second') })
+  assert.equal(second.ok, true)
+  assert.equal(second.provider, provider)
+  assert.ok((second.account === provider || second.account.startsWith(provider + '#')) && second.account !== account)
+  let now = await readAuth()
+  assert.equal(now[account].metadata.accessToken, 'test-current')
+  assert.equal(now[second.account].metadata.loginEmail, 'second@example.test')
+  assert.equal(now[second.account].metadata.userId, 2)
+  assert.equal(now[second.account].metadata.providerId, provider)
+  const again = await reloaded.rpc('apiKey', { provider: 'sub2api-add', method: 0, inputs: panel('second@example.test', 'pw-second') })
+  assert.equal(again.ok, true)
+  assert.equal(again.account, second.account)
+  assert.equal(Object.keys(await readAuth()).length, Object.keys(now).length)
+
+  // A third panel user signs in from the site's own fixed provider slot.
+  const third = await reloaded.rpc('apiKey', { provider, method: 0,
+    inputs: { siteName: '', email: 'third@example.test', password: 'pw-third', operation: 'read', protocol: 'responses' } })
+  assert.equal(third.ok, true)
+  assert.equal(third.provider, provider)
+  assert.notEqual(third.account, second.account)
+  assert.notEqual(third.account, account)
+  now = await readAuth()
+  assert.equal(now[third.account].metadata.loginEmail, 'third@example.test')
+  assert.equal(now[third.account].metadata.userId, 3)
+  assert.equal(now[third.account].metadata.providerId, provider)
+
+  const beforeDirect = hits.length
+  const directInput = (apiKey, label) => ({ site, apiKey, accountName: label, protocol: 'responses', modelsPath: '' })
+  const alpha = await reloaded.rpc('apiKey', { provider: 'sub2api-add', method: 2, inputs: directInput('direct-key-alpha', 'Same label') })
+  assert.equal(alpha.ok, true)
+  assert.equal(alpha.provider, provider)
+  assert.notEqual(alpha.account, second.account)
+  const beta = await reloaded.rpc('apiKey', { provider: 'sub2api-add', method: 2, inputs: directInput('direct-key-beta', 'Same label') })
+  assert.equal(beta.ok, true)
+  assert.equal(beta.provider, provider)
+  assert.notEqual(beta.account, alpha.account)
+  const duplicate = await reloaded.rpc('apiKey', { provider: 'sub2api-add', method: 2, inputs: directInput('direct-key-alpha', 'Same label') })
+  assert.equal(duplicate.ok, true)
+  assert.equal(duplicate.account, alpha.account)
+  now = await readAuth()
+  assert.equal(now[alpha.account].key, 'direct-key-alpha')
+  assert.equal(now[beta.account].key, 'direct-key-beta')
+  assert.equal(now[alpha.account].metadata.accountName, 'Same label')
+  assert.equal(now[beta.account].metadata.accountName, 'Same label')
+  assert.equal(now[alpha.account].metadata.providerId, provider)
+  const directHits = hits.slice(beforeDirect)
+  assert.ok(directHits.length > 0)
+  assert.ok(directHits.every(hit => hit.path === '/v1/models' || hit.path === '/v1/responses'), JSON.stringify(directHits))
+  assert.ok(directHits.filter(hit => hit.path === '/v1/models')
+    .every(hit => hit.auth === 'Bearer direct-key-alpha' || hit.auth === 'Bearer direct-key-beta'))
+  const panelAccountKeys = [account, second.account, third.account].sort()
+  assert.deepEqual(Object.keys(now).filter(key => key === provider || key.startsWith(provider + '#')).sort(),
+    [...panelAccountKeys, alpha.account, beta.account].sort())
+
+  // Key-only accounts answer usage/check-in locally: no panel call, no throw.
+  const beforeLocal = hits.length
+  const localUsage = await reloaded.rpc('usage', { provider, account: alpha.account })
+  assert.equal(localUsage.plan, 'API Key 直连')
+  assert.equal(localUsage.balance, 'N/A')
+  const localCheckin = await reloaded.rpc('checkin', { provider, account: alpha.account })
+  assert.equal(localCheckin.outcome, 'ineligible')
+  // Only the host's own model listing for the account may touch the site;
+  // nothing under the panel API is requested for a key-only account.
+  assert.ok(hits.slice(beforeLocal).every(hit => !hit.path.startsWith('/api/v1/')), JSON.stringify(hits.slice(beforeLocal)))
+
+  // Per-account logout removes only that account.
+  await reloaded.rpc('signOut', { provider, account: beta.account })
+  now = await readAuth()
+  assert.equal(now[beta.account], undefined)
+  for (const key of [account, second.account, third.account, alpha.account]) assert.ok(now[key], key)
+
+  // A fresh host reload keeps one provider id per site, lists every surviving
+  // account with models, and each account's requests use its own credential.
+  const finalHost = await rpcHost()
+  assert.deepEqual(finalHost.ids, [provider, stable, 'sub2api-add'])
+  const finalRows = await finalHost.rpc('providers', {})
+  assert.equal(finalRows.filter(row => row.id.startsWith('sub2api')).length, 3)
+  const row = finalRows.find(item => item.id === provider)
+  assert.equal(row.signedIn, true)
+  assert.deepEqual(row.accounts.map(a => a.key).sort(), [account, second.account, third.account, alpha.account].sort())
+  assert.ok(row.models.some(m => m.id === 'fixture-model'))
+  assert.ok(row.models.some(m => m.id === 'direct-model'))
+  for (const item of row.accounts) assert.ok(Array.isArray(item.models) && item.models.length > 0, `models for ${item.key}`)
+  const extraRow = finalRows.find(item => item.id === stable)
+  assert.equal(extraRow.accounts.length, 1)
+  assert.ok(extraRow.models.length > 0)
+
+  const panelSent = sent.length
+  await fetchEvents(finalHost, second.account, 'fixture-model')
+  assert.equal(sent[panelSent].key, 'Bearer panel-two-key')
+  const directSent = sent.length
+  await fetchEvents(finalHost, alpha.account, 'direct-model')
+  assert.equal(sent[directSent].key, 'Bearer direct-key-alpha')
+  const finalSaved = await readAuth()
+  assert.equal(finalSaved[account].metadata.accessToken, 'test-current')
+  assert.equal(finalSaved[second.account].metadata.loginEmail, 'second@example.test')
+  assert.equal(finalSaved[third.account].metadata.loginEmail, 'third@example.test')
+  assert.equal(finalSaved[alpha.account].key, 'direct-key-alpha')
+  console.log('Same-site multi-account: two panel users, two direct keys, mixed, dedupe, per-account logout, isolated models/usage/checkin verified')
   assert.equal((await readdir(directory)).filter(name => name.endsWith('.lock')).length, 0)
 } finally {
   for (const child of children) child.stdin.end()

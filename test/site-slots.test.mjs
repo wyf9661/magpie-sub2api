@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { site00, site01, site02, site03 } from '../site-plugins.mjs';
 import * as slots from '../site-plugins.mjs';
+import { _internal as pluginInternals } from '../index.mjs';
 
 const json = data => Response.json({ code: 0, data });
 
@@ -96,7 +97,7 @@ test('delisted legacy model ids are not restored', async t => {
     });
 });
 
-test('a saved add-slot auth is assigned a stable site provider and keeps a fresh add slot', async t => {
+test('a saved add-slot auth keeps its provider key and a fresh add slot gets another id', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'sub2api-add-reload-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify({
@@ -111,8 +112,8 @@ test('a saved add-slot auth is assigned a stable site provider and keeps a fresh
   }));
   const first = await site00({ directory });
   const second = await site01({ directory });
-  assert.equal(first.auth.provider, 'sub2api-legacy-example-test');
-  assert.equal(second.auth.provider, 'sub2api-add');
+  assert.equal(first.auth.provider, 'sub2api-add');
+  assert.equal(second.auth.provider, 'sub2api-site-01');
 });
 
 test('derived site provider ids avoid external providers, route groups and the add slot', async t => {
@@ -164,8 +165,8 @@ test('named site slots expose one independent Sub2API provider per configured si
   assert.equal(first.auth.provider, 'sub2api');
   assert.equal(second.auth.provider, 'sub2api-two-example-test');
   assert.equal(add.auth.provider, 'sub2api-add');
-  assert.equal(first.auth.single, true);
-  assert.equal(second.auth.single, true);
+  assert.equal(first.auth.single, false);
+  assert.equal(second.auth.single, false);
   assert.match(first.auth.icon, /^data:image\/svg\+xml,/);
   assert.equal(first.auth.icon, second.auth.icon);
   assert.equal(first.config && typeof first.config, 'function');
@@ -178,7 +179,7 @@ test('named site slots expose one independent Sub2API provider per configured si
   assert.equal(config.provider['sub2api-add'].name, 'Sub2API');
 });
 
-test('new login is saved to the already-loaded add-site hook until the next host reload', async t => {
+test('new login is saved under the derived site provider id before the next host reload', async t => {
   const directory = await fixture(t);
   const add = await site02({ directory });
   const config = { provider: {} };
@@ -198,8 +199,9 @@ test('new login is saved to the already-loaded add-site hook until the next host
       usagePath: '', checkinStatusPath: '', checkinClaimPath: '',
     });
     assert.equal(result.type, 'success');
-    assert.equal(result.provider, 'sub2api-add');
-    assert.equal(config.provider['sub2api-add'].name, 'Third Site · three.example.test');
+    assert.equal(result.provider, 'sub2api-three-example-test');
+    assert.equal(result.metadata.providerId, 'sub2api-three-example-test');
+    assert.equal(config.provider['sub2api-add'].name, 'Sub2API');
     assert.equal(result.metadata.site, 'https://three.example.test');
   });
 });
@@ -259,6 +261,7 @@ test('the host snapshot cannot move a changed legacy credential or overwrite an 
     const doc = JSON.parse(await readFile(file, 'utf8'));
     doc.sub2api.metadata.providerId = 'sub2api';
     await writeFile(file, JSON.stringify(doc));
+    if (mode === 'group') await writeFile(join(directory, 'providers.json'), JSON.stringify({ groups: { 'sub2api-two-example-test': {} } }));
     const writes = [];
     const input = { directory, client: { auth: {
       async lock({ path }, run) { return run(structuredClone(doc[path.id])); },
@@ -269,10 +272,18 @@ test('the host snapshot cannot move a changed legacy credential or overwrite an 
     if (mode === 'removed') delete doc['sub2api#second'];
     if (mode === 'replaced') doc['sub2api#second'].metadata.accessToken = 'new-auth';
     if (mode === 'target') doc['sub2api-two-example-test#second'] = structuredClone(doc.sub2api);
-    if (mode === 'group') await writeFile(join(directory, 'providers.json'), JSON.stringify({ groups: { 'sub2api-two-example-test': {} } }));
     await writeFile(file, JSON.stringify(doc));
     await site01(input);
-    assert.deepEqual(writes, [], mode);
+    if (mode === 'group') {
+      // Copied under a derived id that stays clear of the occupied provider
+      // id; the source keeps its own key because the host has no conditional
+      // delete.
+      assert.equal(writes.length, 1);
+      assert.match(writes[0], /^sub2api-two-example-test-[0-9a-f]{8}#second$/);
+      assert.ok(!writes.includes('sub2api-two-example-test#second'));
+    } else {
+      assert.deepEqual(writes, [], mode);
+    }
   }
 });
 
@@ -346,7 +357,7 @@ test('a provider slot never forwards a mismatched account or site', async t => {
   });
 });
 
-test('conflicting accounts at one site prevent a single-account login before I/O', async t => {
+test('multiple accounts at one site are allowed to sign in without a record-count conflict', async t => {
   const directory = await fixture(t);
   const file = join(directory, 'plugin-auth.json');
   const auth = JSON.parse(await readFile(file, 'utf8'));
@@ -354,10 +365,154 @@ test('conflicting accounts at one site prevent a single-account login before I/O
   await writeFile(file, JSON.stringify(auth));
   const first = await site00({ directory });
   let calls = 0;
-  await withFetch(async () => { calls++; return new Response('unexpected'); }, async () => {
-    const result = await first.auth.methods[1].authorize({ accessToken: 'local-test' });
-    assert.equal(result.type, 'failed');
-    assert.equal(calls, 0);
-    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), auth);
+  await withFetch(async url => {
+    calls++;
+    if (String(url).endsWith('/auth/me')) return json({ email: 'another@example.test', id: 9 });
+    if (String(url).includes('/keys?')) return json({ page: 1, page_size: 100, total: 1, pages: 1,
+      items: [{ id: 9, group_id: 7, status: 'active', key: 'key-nine', quota: 0, quota_used: 0 }] });
+    return Response.json({ object: 'list', data: [{ id: 'model' }] });
+  }, async () => {
+    const result = await first.auth.methods[1].authorize({ accessToken: 'test-access' });
+    assert.equal(result.type, 'success');
+    assert.ok(calls > 0);
   });
+});
+
+test('a second sign-in to an existing site joins its provider instead of creating a rival entry', async t => {
+  const directory = await fixture(t);
+  const file = join(directory, 'plugin-auth.json');
+  const doc = JSON.parse(await readFile(file, 'utf8'));
+  doc['sub2api#direct'] = {
+    type: 'api', key: 'direct-key-one',
+    metadata: {
+      site: 'https://one.example.test', providerId: 'sub2api', authMode: 'api-key',
+      apiKeyId: 'active', protocol: 'responses', accountName: 'Direct One',
+    },
+  };
+  await writeFile(file, JSON.stringify(doc));
+  const [first, second, add] = await Promise.all([site00({ directory }), site01({ directory }), site02({ directory })]);
+  assert.equal(first.auth.provider, 'sub2api');
+  assert.equal(second.auth.provider, 'sub2api-two-example-test');
+  assert.equal(add.auth.provider, 'sub2api-add');
+  await withFetch(async url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/v1/auth/me') return json({ id: 9, email: 'nine@example.test' });
+    if (path === '/api/v1/keys') return json({ page: 1, page_size: 100, total: 1, pages: 1,
+      items: [{ id: 9, group_id: 7, status: 'active', key: 'key-nine', quota: 0, quota_used: 0 }] });
+    return Response.json({ object: 'list', data: [{ id: 'model-nine' }] });
+  }, async () => {
+    const panel = await add.auth.methods[1].authorize({
+      site: 'https://one.example.test', accessToken: 'test-nine', refreshToken: '', protocol: 'responses',
+      usagePath: '', checkinStatusPath: '', checkinClaimPath: '',
+    });
+    assert.equal(panel.type, 'success');
+    assert.equal(panel.provider, 'sub2api');
+    assert.equal(panel.metadata.providerId, 'sub2api');
+    const direct = await add.auth.methods[2].authorize({
+      site: 'https://one.example.test', apiKey: 'direct-key-two', accountName: 'Direct Two',
+      protocol: 'responses', modelsPath: '',
+    });
+    assert.equal(direct.type, 'success');
+    assert.equal(direct.provider, 'sub2api');
+    assert.equal(direct.metadata.providerId, 'sub2api');
+    // What the host does with those results: save each under result.provider
+    // with a fresh account key (host.js save()/freshKey()).
+    doc['sub2api#nine'] = { type: 'api', key: panel.key, metadata: panel.metadata };
+    doc['sub2api#direct-two'] = { type: 'api', key: direct.key, metadata: direct.metadata };
+    await writeFile(file, JSON.stringify(doc));
+  });
+  const registry = await pluginInternals.siteRegistry(directory);
+  const entries = registry.filter(entry => entry.site === 'https://one.example.test');
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].providerId, 'sub2api');
+  assert.deepEqual(entries[0].records.map(({ key }) => key).sort(),
+    ['sub2api', 'sub2api#direct', 'sub2api#direct-two', 'sub2api#nine']);
+  const reload = await site00({ directory });
+  assert.equal(reload.auth.provider, 'sub2api');
+  const reloadAdd = await site02({ directory });
+  assert.equal(reloadAdd.auth.provider, 'sub2api-add');
+});
+
+test('an account another plugin owns is never grouped into a Sub2API site provider', async t => {
+  const directory = await fixture(t);
+  const file = join(directory, 'plugin-auth.json');
+  const doc = JSON.parse(await readFile(file, 'utf8'));
+  doc['sub2api-foreign#x'] = {
+    type: 'api', key: 'foreign-key',
+    metadata: { site: 'https://one.example.test', providerId: 'sub2api-foreign' },
+  };
+  await writeFile(file, JSON.stringify(doc));
+  await writeFile(join(directory, 'plugin-providers.json'), JSON.stringify({
+    providers: [{ id: 'sub2api-foreign', spec: 'github:someone/other-plugin' }],
+  }));
+  const first = await site00({ directory });
+  assert.equal(first.auth.provider, 'sub2api');
+  const registry = await pluginInternals.siteRegistry(directory);
+  const siteOne = registry.find(entry => entry.site === 'https://one.example.test');
+  assert.deepEqual(siteOne.records.map(({ key }) => key), ['sub2api']);
+  assert.equal(registry.some(entry => entry.providerId === 'sub2api-foreign'), false);
+});
+
+test('a derived site id named in providers.json before plugin-providers lists it stays the provider id', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-derived-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const id = 'sub2api-one-example-test';
+  await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify({
+    [id]: {
+      type: 'api', key: KEY,
+      metadata: {
+        site: 'https://one.example.test', providerId: id, email: 'one@example.test', accessToken: 'access-one',
+        apiKeyId: 1, apiKeys: [{ id: 1, key: KEY, usable: true, unlimited: true, remaining: 0, active: true }],
+      },
+    },
+  }));
+  await writeFile(join(directory, 'providers.json'), JSON.stringify({ providers: [{ id, models: ['m'] }] }));
+  const first = await site00({ directory });
+  assert.equal(first.auth.provider, id);
+  const add = await site01({ directory });
+  assert.equal(add.auth.provider, 'sub2api-add');
+});
+
+test('a rival account key at one site is copied under the chosen provider id and idempotent on reload', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-rival-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const canonical = 'sub2api-one-example-test';
+  const rival = 'sub2api-one-example-test-879b21fa';
+  const doc = {
+    [canonical]: {
+      type: 'api', key: 'key-one',
+      metadata: { site: 'https://one.example.test', providerId: canonical, email: 'one@example.test',
+        loginEmail: 'one@example.test', accessToken: 'tok-one', apiKeyId: 1,
+        apiKeys: [{ id: 1, key: 'key-one', usable: true, unlimited: true, remaining: 0, active: true }] },
+    },
+    [rival]: {
+      type: 'api', key: 'key-two',
+      metadata: { site: 'https://one.example.test', providerId: rival, email: 'two@example.test',
+        loginEmail: 'two@example.test', accessToken: 'tok-two', apiKeyId: 2,
+        apiKeys: [{ id: 2, key: 'key-two', usable: true, unlimited: true, remaining: 0, active: true }] },
+    },
+  };
+  await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify(doc));
+  const load = async () => {
+    const writes = [];
+    const current = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
+    const input = { directory, client: { auth: {
+      async lock({ path }, run) { return run(current[path.id] === undefined ? undefined : structuredClone(current[path.id])); },
+      async set({ path, body }) { writes.push(path.id); current[path.id] = body; },
+    } } };
+    const first = await site00(input);
+    await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify(current));
+    return { first, writes, doc: current };
+  };
+  const one = await load();
+  assert.equal(one.first.auth.provider, canonical);
+  assert.equal(one.writes.length, 1);
+  assert.match(one.writes[0], /^sub2api-one-example-test#[0-9a-f]{8}$/);
+  assert.equal(one.doc[one.writes[0]].metadata.providerId, canonical);
+  assert.equal(one.doc[one.writes[0]].metadata.loginEmail, 'two@example.test');
+  assert.equal(one.doc[rival].metadata.loginEmail, 'two@example.test');
+  assert.equal(one.doc[canonical].metadata.loginEmail, 'one@example.test');
+  const two = await load();
+  assert.equal(two.first.auth.provider, canonical);
+  assert.deepEqual(two.writes, []);
 });

@@ -334,7 +334,7 @@ export async function login(site, email, password, opts = {}) {
   try { data = await request(canonical, LOGIN_PATH, { fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: 'POST', body: { email, password } }); }
   catch (error) { throw authFailure(error); }
   const tokens = parseTokenData(data), user = isObject(data?.user) ? data.user : {};
-  return { type: 'api', key: '', metadata: { site: canonical, email, ...(nonEmpty(user.username) ? { username: user.username } : {}), password, accessToken: tokens.accessToken,
+  return { type: 'api', key: '', metadata: { site: canonical, email, ...(user.id !== undefined && user.id !== null ? { userId: user.id } : {}), ...(nonEmpty(user.username) ? { username: user.username } : {}), password, accessToken: tokens.accessToken,
     ...(tokens.refreshToken !== undefined ? { refreshToken: tokens.refreshToken } : {}), ...(tokens.expiresAt !== undefined ? { expiresAt: tokens.expiresAt } : {}) } };
 }
 export function authField(auth, key) {
@@ -409,14 +409,37 @@ async function renewSession(auth, opts, force) {
   if (nonEmpty(creds.email) && typeof creds.password === 'string' && creds.password.length > 0) return loginInto(auth, creds, site, opts);
   throw new ApiError('session_expired', 'Sign-in is required.', { reason: 'no_credentials' });
 }
-async function persist(save, auth) {
+async function persist(save, auth, base) {
   if (typeof save !== 'function') return;
-  try { await save(auth); } catch {}
+  try { await save(auth, base); } catch {}
+}
+async function withLockedAccount(opts, fn) {
+  if (typeof opts.lock !== 'function') return fn(undefined, false);
+  let ran = false, result;
+  await opts.lock(async stored => {
+    ran = true;
+    result = await fn(stored, true);
+    return result;
+  });
+  if (ran) return result;
+  return fn(undefined, false);
+}
+export function sessionState(auth) {
+  const c = credentials(auth);
+  return JSON.stringify([c.accessToken ?? null, c.refreshToken ?? null, c.expiresAt ?? null]);
 }
 export async function ensureSession(auth, opts = {}) {
-  const updated = await renewSession(auth, opts, false);
-  if (updated !== auth) await persist(opts.save, updated);
-  return updated;
+  if (usableToken(credentials(auth), Date.now())) return auth;
+  opts.signal?.throwIfAborted?.();
+  return withLockedAccount(opts, async (stored, locked) => {
+    opts.signal?.throwIfAborted?.();
+    if (locked && stored === undefined) return auth;
+    const current = stored ?? auth;
+    if (usableToken(credentials(current), Date.now())) return current;
+    const updated = await renewSession(current, opts, false);
+    if (updated !== current) await persist(opts.save, updated, current);
+    return updated;
+  });
 }
 function requestAuth(auth, path, opts) {
   const creds = credentials(auth);
@@ -438,11 +461,21 @@ export async function authenticatedRequest(auth, path, opts = {}) {
     if (opts.noReplay === true) {
       throw new ApiError('session_expired', 'Sign-in expired while changing API keys; sign in again.', { status: 401, reason: 'unauthorized' });
     }
-    try { current = await renewSession(current, opts, true); } catch (renewError) {
-      if (renewError instanceof ApiError && renewError.code === 'session_expired') throw renewError;
-      throw authFailure(renewError);
-    }
-    await persist(opts.save, current);
+    current = await withLockedAccount(opts, async (stored, locked) => {
+      opts.signal?.throwIfAborted?.();
+      if (locked && stored === undefined) throw new ApiError('session_expired', 'Sign-in is required.', { status: 401, reason: 'unauthorized' });
+      const base = stored ?? current;
+      // Another host renewed or re-signed this account while we waited: use
+      // the stored credentials instead of spending the old refresh token.
+      if (base !== current && sessionState(base) !== sessionState(current)) return base;
+      let renewed;
+      try { renewed = await renewSession(base, opts, true); } catch (renewError) {
+        if (renewError instanceof ApiError && renewError.code === 'session_expired') throw renewError;
+        throw authFailure(renewError);
+      }
+      await persist(opts.save, renewed, base);
+      return renewed;
+    });
     try { return { data: await requestAuth(current, path, opts), auth: current }; } catch (retryError) {
       if (retryError instanceof ApiError && retryError.status === 401) throw new ApiError('session_expired', 'Sign-in is required.', { status: 401, reason: 'unauthorized' });
       throw retryError;
@@ -865,6 +898,7 @@ async function rereadCheckin(auth, opts, source) {
 }
 const doneFromStatus = (status) => withCredit({ outcome: 'done', message: 'Already checked in today.' }, creditValue(status.reward_amount));
 export async function checkinOnce(auth, opts = {}) {
+  if (isKeyOnlyAuth(auth)) return { outcome: 'ineligible', message: 'API Key 直连账号不支持签到。' };
   const site = credentials(auth).site;
   const format = meta(auth, 'checkinFormat');
   if (format === 'none') return { outcome: 'inactive', message: 'This site has no daily check-in activity.' };
@@ -953,7 +987,24 @@ function modelWindow(provider) {
   }).join('、').slice(0, 100);
   return { name: '模型', display: ids.length + ' 个 · ' + sample + (ids.length > 3 ? '…' : '') };
 }
+// keyOnlyAuth is whether an account has no Sub2API panel session (no access
+// token, no refresh token, no login email and password) but carries a model
+// key: an "API Key 直连" account, or an older GPT account kept only by its
+// key. Their usage and check-in are answered locally: the panel API would
+// otherwise try to renew a session they never had and mark the sign-in
+// expired.
+export function isKeyOnlyAuth(auth) {
+  const creds = credentials(auth);
+  const session = nonEmpty(creds.accessToken) || nonEmpty(creds.refreshToken) ||
+    (nonEmpty(creds.email) && typeof creds.password === 'string' && creds.password.length > 0);
+  return !session && nonEmpty(authField(auth, 'key'));
+}
+function keyOnlyUsage(auth) {
+  const name = authField(auth, 'accountName');
+  return { user: nonEmpty(name) ? name : 'API Key 直连', plan: 'API Key 直连', balance: 'N/A', windows: [] };
+}
 export async function usageOnce(auth, opts = {}) {
+  if (isKeyOnlyAuth(auth)) return keyOnlyUsage(auth);
   const site = credentials(auth).site;
   const plan = usagePlan(auth, site);
   let target;

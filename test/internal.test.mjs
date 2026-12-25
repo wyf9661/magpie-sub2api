@@ -1408,3 +1408,99 @@ test('savedApiKeys never resurrects auth.key when an apiKeys array exists', () =
   expired.key = 'sk-synthetic-expired-active';
   assert.deepEqual(savedApiKeys(expired), []);
 });
+
+function lockedState(auth) {
+  let current = structuredClone(auth);
+  let held = false;
+  const waiters = [];
+  const saves = [];
+  const lock = async (fn) => {
+    if (held) await new Promise((resolve) => waiters.push(resolve));
+    held = true;
+    try { return await fn(structuredClone(current)); }
+    finally {
+      held = false;
+      const next = waiters.shift();
+      if (next) next();
+    }
+  };
+  const save = async (updated) => { saves.push(updated); current = structuredClone(updated); };
+  return { lock, save, saves, write(updated) { current = structuredClone(updated); }, get current() { return current; } };
+}
+
+test('ensureSession serializes concurrent expired refreshes under auth.lock and spends one refresh token', async () => {
+  const expired = () => nestedAuth({ accessToken: TOKEN, expiresAt: PAST });
+  const state = lockedState(expired());
+  const q = queue(envelope(authData()));
+  const [one, two] = await Promise.all([
+    ensureSession(expired(), { fetchImpl: q.fetchImpl, lock: state.lock, save: state.save }),
+    ensureSession(expired(), { fetchImpl: q.fetchImpl, lock: state.lock, save: state.save }),
+  ]);
+  assert.equal(q.calls.filter((call) => call.url.endsWith('/api/v1/auth/refresh')).length, 1);
+  assert.equal(state.saves.length, 1);
+  assert.equal(one.metadata.accessToken, NEW_TOKEN);
+  assert.equal(two.metadata.accessToken, NEW_TOKEN);
+  assert.equal(state.current.metadata.accessToken, NEW_TOKEN);
+  assert.equal(state.current.metadata.refreshToken, NEW_REFRESH);
+});
+
+test('ensureSession takes credentials another host already renewed instead of refreshing again', async () => {
+  const state = lockedState(nestedAuth({ accessToken: TOKEN, expiresAt: PAST }));
+  state.write(nestedAuth({ accessToken: NEW_TOKEN, refreshToken: NEW_REFRESH, expiresAt: FUTURE }));
+  const q = queue(envelope(authData()));
+  const result = await ensureSession(nestedAuth({ accessToken: TOKEN, expiresAt: PAST }),
+    { fetchImpl: q.fetchImpl, lock: state.lock, save: state.save });
+  assert.equal(result.metadata.accessToken, NEW_TOKEN);
+  assert.equal(q.calls.length, 0);
+  assert.equal(state.saves.length, 0);
+});
+
+test('ensureSession cancellation aborts before a refresh request is made', async () => {
+  const state = lockedState(nestedAuth({ accessToken: TOKEN, expiresAt: PAST }));
+  const q = queue(envelope(authData()));
+  const signal = AbortSignal.abort();
+  await assert.rejects(ensureSession(nestedAuth({ accessToken: TOKEN, expiresAt: PAST }),
+    { fetchImpl: q.fetchImpl, lock: state.lock, save: state.save, signal }),
+  (error) => error.name === 'AbortError' || error.code === 'aborted');
+  assert.equal(q.calls.length, 0);
+});
+
+test('authenticatedRequest retries a 401 with a token another host saved, without refreshing', async () => {
+  const stale = nestedAuth({ accessToken: TOKEN, expiresAt: FUTURE });
+  const state = lockedState(nestedAuth({ accessToken: NEW_TOKEN, refreshToken: NEW_REFRESH, expiresAt: FUTURE }));
+  const q = queue(rejection(401, { code: 1, message: 'token expired' }), envelope({ email: EMAIL, balance: 1 }));
+  const result = await authenticatedRequest(stale, '/api/v1/auth/me', { fetchImpl: q.fetchImpl, lock: state.lock, save: state.save });
+  assert.equal(result.auth.metadata.accessToken, NEW_TOKEN);
+  assert.equal(q.calls.length, 2);
+  assert.equal(q.calls[1].init.headers.authorization, `Bearer ${NEW_TOKEN}`);
+  assert.equal(q.calls.filter((call) => call.url.includes('/api/v1/auth/refresh')).length, 0);
+  assert.equal(state.saves.length, 0);
+});
+
+test('key-only accounts answer usage and check-in locally without a panel session', async () => {
+  const direct = {
+    type: 'api', key: 'direct-key-one',
+    metadata: { site: SITE, authMode: 'api-key', protocol: 'responses', accountName: 'Direct One' },
+  };
+  let calls = 0;
+  const fetchImpl = async () => { calls += 1; throw new Error('key-only must not call the network'); };
+  const usage = await usageOnce(direct, { fetchImpl });
+  assert.equal(usage.plan, 'API Key 直连');
+  assert.equal(usage.user, 'Direct One');
+  assert.equal(usage.balance, 'N/A');
+  assert.deepEqual(usage.windows, []);
+  assert.equal(usage.signIn, undefined);
+  assert.equal(usage.error, undefined);
+  const checkin = await checkinOnce(direct, { fetchImpl });
+  assert.equal(checkin.outcome, 'ineligible');
+  assert.equal(checkin.signIn, undefined);
+  assert.equal(calls, 0);
+
+  // A legacy key-only record (no panel session fields) is treated the same.
+  const legacy = { type: 'api', key: 'legacy-key', metadata: { site: SITE, baseURL: `${SITE}/v1` } };
+  const legacyUsage = await usageOnce(legacy, { fetchImpl });
+  assert.equal(legacyUsage.plan, 'API Key 直连');
+  assert.equal(legacyUsage.balance, 'N/A');
+  assert.equal((await checkinOnce(legacy, { fetchImpl })).outcome, 'ineligible');
+  assert.equal(calls, 0);
+});
