@@ -84,6 +84,11 @@ function configuredEndpoint(auth, site, pathField, urlField, fallback) {
     ? { path: fallback, rootRelative: false }
     : { path: normalizeEndpointPath(site, value), rootRelative: true };
 }
+// Check-in may live on a dedicated site instead of the API origin.
+function checkinSiteOf(auth, site) {
+  const override = meta(auth, 'checkinSite');
+  return nonEmpty(override) ? normalizeSite(override) : site;
+}
 function responseInScope(response, base, prefix) {
   if (!nonEmpty(response.url)) return true;
   try {
@@ -389,7 +394,8 @@ function requestAuth(auth, path, opts) {
   const metadata = isObject(auth?.metadata) ? auth.metadata : {};
   const headers = { ...(isObject(metadata.requestHeaders) ? metadata.requestHeaders : {}) };
   if (nonEmpty(metadata.userAgent)) headers['user-agent'] = metadata.userAgent;
-  return request(creds.site, path, { token: creds.accessToken, headers, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, allowBare: opts.allowBare, rootRelative: opts.rootRelative });
+  const site = nonEmpty(opts.site) ? opts.site : creds.site;
+  return request(site, path, { token: creds.accessToken, headers, fetchImpl: opts.fetchImpl, signal: opts.signal, timeoutMs: opts.timeoutMs, method: opts.method, body: opts.body, query: opts.query, allowEmpty: opts.allowEmpty, allowBare: opts.allowBare, rootRelative: opts.rootRelative });
 }
 export async function authenticatedRequest(auth, path, opts = {}) {
   safePath(path);
@@ -813,11 +819,13 @@ export async function checkinOnce(auth, opts = {}) {
   const site = credentials(auth).site;
   const format = meta(auth, 'checkinFormat');
   if (format === 'none') return { outcome: 'inactive', message: 'This site has no daily check-in activity.' };
+  let checkinSite;
+  try { checkinSite = checkinSiteOf(auth, site); } catch (error) { return checkinFailure(error, 'status'); }
   let sources;
   try {
     if (['panel', 'redeem', 'signin', 'custom', 'claim', 'perks'].includes(format)) {
-      const statusPath = configuredEndpoint(auth, site, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
-      const claimPath = configuredEndpoint(auth, site, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
+      const statusPath = configuredEndpoint(auth, checkinSite, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
+      const claimPath = configuredEndpoint(auth, checkinSite, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
       let query = meta(auth, 'checkinStatusQuery');
       if (format === 'redeem' && (!isObject(query) || !Object.hasOwn(query, 'month'))) {
         const shifted = new Date(Date.now() + 8 * 60 * 60 * 1000);
@@ -830,8 +838,8 @@ export async function checkinOnce(auth, opts = {}) {
       };
       sources = { pro: source, site: source, claim: claimPath };
     } else {
-      const status = configuredEndpoint(auth, site, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
-      const claim = configuredEndpoint(auth, site, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
+      const status = configuredEndpoint(auth, checkinSite, 'checkinStatusPath', 'checkinStatusUrl', CHECKIN_STATUS_PATH);
+      const claim = configuredEndpoint(auth, checkinSite, 'checkinClaimPath', 'checkinClaimUrl', CHECKIN_PATH);
       sources = {
         pro: { ...PRO_CHECKIN, path: status.path, rootRelative: status.rootRelative },
         site: { ...SITE_CHECKIN, path: claim.path, rootRelative: claim.rootRelative },
@@ -839,7 +847,7 @@ export async function checkinOnce(auth, opts = {}) {
       };
     }
   } catch (error) { return checkinFailure(error, 'status'); }
-  const signal = withBudget(opts.signal, CHECKIN_BUDGET), scoped = { ...opts, signal, allowBare: true };
+  const signal = withBudget(opts.signal, CHECKIN_BUDGET), scoped = { ...opts, signal, allowBare: true, site: checkinSite };
   const read = await readCheckinStatus(auth, scoped, sources);
   if (read.failure) return read.failure;
   const { source, status } = read, current = read.auth;

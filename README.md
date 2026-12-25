@@ -25,7 +25,7 @@
 - **请求兼容**：Responses 请求会删除 `previous_response_id`、设置 `store:false`，并把 system/developer 输入提升为 `instructions`；Claude 模型补充所需的 CLI 身份。账号 metadata 可保存 `userAgent` 和安全的 `requestHeaders`，模型列表与推理请求都会使用。
 - **旧账号**：只有 API key + `baseURL` 的账号仍可用于推理（site 回退 `baseURL`）。
 - **每日签到**：默认使用 `GET /api/v1/redeem/checkin/status` 读取状态，`POST /api/v1/redeem/checkin` 领取；
-  站点可配置同源状态/领取路径。状态未知、需要验证或上游响应歧义时 fail closed。
+  站点可配置状态/领取路径，也可配置独立的签到站点地址（`checkinSite`，默认与 API 站点同源）。状态未知、需要验证或上游响应歧义时 fail closed。
 
 ## 登录
 
@@ -35,7 +35,7 @@ magpie plugin login sub2api 2   # 访问令牌 AT + refresh token（本项目新
 ```
 
 方法 2 的提示：站点根地址 → 站点显示名称（可留空）→ `accessToken` → `refreshToken`（可选）→ 协议 →
-余额查询路径（可留空）→ 签到状态路径（可留空）→ 签到领取路径（可留空）。
+余额查询路径（可留空）→ 签到站点地址（可留空）→ 签到状态路径（可留空）→ 签到领取路径（可留空）。
 令牌可在站点登录后从浏览器 Local Storage 复制；`accessToken` 过期时插件用
 `refreshToken` 续期（刷新会轮换 refresh token，插件会写回）。
 
@@ -44,13 +44,14 @@ magpie plugin login sub2api 2   # 访问令牌 AT + refresh token（本项目新
 可在登录时或已有账号 metadata 中配置：
 
 - `usagePath` / `usageUrl`：余额查询路径，默认 `/api/v1/auth/me`。
+- `checkinSite`：可选的独立签到站点根地址（如 `https://checkin.example.com`），与 API 站点同校验（HTTPS、无 userinfo/query/hash）；设置后签到状态、领取及它们的 `checkinStatusPath`/`checkinClaimPath` 只走该地址，留空默认与 API 站点同源。
 - `checkinStatusPath` / `checkinStatusUrl`：签到状态路径，默认 `/api/v1/redeem/checkin/status`。
 - `checkinClaimPath` / `checkinClaimUrl`：签到领取路径，默认 `/api/v1/redeem/checkin`。
 - `usageStatsPath` / `usageStatsUrl`：可选的累计/今日用量统计路径；读取 `total_actual_cost`、`today_actual_cost`、`today_requests`、`today_tokens`。
 - `checkinFormat`：迁移站点可设为 `panel`、`redeem`、`signin`、`custom`、`claim` 或 `perks`，分别解析对应站点的状态/领取响应；`none` 表示站点没有签到。
 - `preferredGroups`：可选，分组名或分组 ID 的数组（字符串或数字均可，如 `["公益", "稳定"]`、`[14, 8]`）；同名模型在多个分组都可用时按此顺序优先选 Key，未列出的分组排在后面。
 
-所有自定义值都必须解析为与站点同源、根相对的路径；拒绝跨域 URL、userinfo、query、fragment、
+除 `checkinSite` 外，所有自定义路径都必须解析为与对应站点（默认 API 站点，签到路径为 `checkinSite`）同源、根相对的路径；拒绝跨域 URL、userinfo、query、fragment、
 点段、反斜杠、控制字符、空字节和双斜杠等不安全形式。校验在本地完成，失败时不发请求、不回显凭据。
 
 ## 从 GPT 插件迁移

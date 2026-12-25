@@ -682,16 +682,18 @@ function siteOf(auth) {
 }
 
 function endpointMetadata(site, inputs) {
+  const rawCheckinSite = String(inputs?.checkinSite ?? "").trim()
+  const checkinSite = rawCheckinSite ? normalizeSite(rawCheckinSite) : ""
   const fields = [
-    ["usagePath", "usageUrl"],
-    ["usageStatsPath", "usageStatsUrl"],
-    ["checkinStatusPath", "checkinStatusUrl"],
-    ["checkinClaimPath", "checkinClaimUrl"],
+    ["usagePath", "usageUrl", site],
+    ["usageStatsPath", "usageStatsUrl", site],
+    ["checkinStatusPath", "checkinStatusUrl", checkinSite || site],
+    ["checkinClaimPath", "checkinClaimUrl", checkinSite || site],
   ]
-  const metadata = {}
-  for (const [pathField, urlField] of fields) {
+  const metadata = checkinSite ? { checkinSite } : {}
+  for (const [pathField, urlField, base] of fields) {
     const value = nonEmpty(inputs?.[pathField]) ? inputs[pathField] : inputs?.[urlField]
-    if (nonEmpty(value)) metadata[pathField] = normalizeEndpointPath(site, value)
+    if (nonEmpty(value)) metadata[pathField] = normalizeEndpointPath(base, value)
   }
   return metadata
 }
@@ -718,6 +720,15 @@ const AT_PROMPTS = [
     options: PROTOCOL_OPTIONS,
   },
   { type: "text", key: "usagePath", message: "余额查询 URL/路径（可留空使用默认路径）" },
+  {
+    type: "text", key: "checkinSite", message: "签到站点地址（可留空，默认与 API 站点相同）",
+    placeholder: "https://checkin.example.com",
+    validate(value) {
+      const text = String(value ?? "").trim()
+      if (!text) return undefined
+      try { normalizeSite(text); return undefined } catch { return "请输入有效的 HTTPS 签到站点根地址（可留空）" }
+    },
+  },
   { type: "text", key: "checkinStatusPath", message: "签到状态 URL/路径（可留空使用默认路径）" },
   { type: "text", key: "checkinClaimPath", message: "签到领取 URL/路径（可留空使用默认路径）" },
 ]
@@ -1008,6 +1019,7 @@ async function server(input, options = {}, slot = 0) {
             if (answers.refreshToken === undefined) return AT_PROMPT_BY_KEY.refreshToken
             if (!PROTOCOLS.has(answers.protocol)) return AT_PROMPT_BY_KEY.protocol
             if (answers.usagePath === undefined) return AT_PROMPT_BY_KEY.usagePath
+            if (answers.checkinSite === undefined) return AT_PROMPT_BY_KEY.checkinSite
             if (answers.checkinStatusPath === undefined) return AT_PROMPT_BY_KEY.checkinStatusPath
             if (answers.checkinClaimPath === undefined) return AT_PROMPT_BY_KEY.checkinClaimPath
             return null

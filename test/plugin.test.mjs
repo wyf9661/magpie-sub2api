@@ -534,9 +534,10 @@ test('AT login saves validated custom endpoints and rotated access/refresh token
   const method = value.auth.methods[1];
   const askBase = { site: SITE, siteName: '', accessToken: ACCESS, refreshToken: REFRESH, protocol: 'auto' };
   assert.equal((await method.ask(askBase)).key, 'usagePath');
-  assert.equal((await method.ask({ ...askBase, usagePath: '' })).key, 'checkinStatusPath');
-  assert.equal((await method.ask({ ...askBase, usagePath: '', checkinStatusPath: '' })).key, 'checkinClaimPath');
-  assert.equal(await method.ask({ ...askBase, usagePath: '', checkinStatusPath: '', checkinClaimPath: '' }), null);
+  assert.equal((await method.ask({ ...askBase, usagePath: '' })).key, 'checkinSite');
+  assert.equal((await method.ask({ ...askBase, usagePath: '', checkinSite: '' })).key, 'checkinStatusPath');
+  assert.equal((await method.ask({ ...askBase, usagePath: '', checkinSite: '', checkinStatusPath: '' })).key, 'checkinClaimPath');
+  assert.equal(await method.ask({ ...askBase, usagePath: '', checkinSite: '', checkinStatusPath: '', checkinClaimPath: '' }), null);
 
   const rotatedAccess = 'synthetic-access-token-rotated';
   const rotatedRefresh = 'synthetic-refresh-token-rotated';
@@ -549,6 +550,7 @@ test('AT login saves validated custom endpoints and rotated access/refresh token
   try {
     const result = await method.authorize({
       ...askBase, siteName: 'Token Site', usagePath: `${SITE}/wallet/custom`,
+      checkinSite: 'https://checkin.example.test/',
       checkinStatusPath: '/v2/checkin/status', checkinClaimPath: '/v2/checkin/claim'
     }, {});
     assert.equal(result.type, 'success');
@@ -556,6 +558,7 @@ test('AT login saves validated custom endpoints and rotated access/refresh token
     assert.equal(result.metadata.accessToken, rotatedAccess);
     assert.equal(result.metadata.refreshToken, rotatedRefresh);
     assert.equal(result.metadata.usagePath, '/wallet/custom');
+    assert.equal(result.metadata.checkinSite, 'https://checkin.example.test');
     assert.equal(result.metadata.checkinStatusPath, '/v2/checkin/status');
     assert.equal(result.metadata.checkinClaimPath, '/v2/checkin/claim');
     assert.equal(q.calls[1].init.method, 'POST');
@@ -576,6 +579,18 @@ test('invalid custom endpoint fails locally without exposing credentials', async
     }, {});
     assert.equal(result.type, 'failed');
     for (const secret of [ACCESS, REFRESH, PASSWORD, MODEL_KEY]) assert.equal(JSON.stringify(result).includes(secret), false);
+    assert.equal(q.calls.length, 0);
+    const insecureCheckinSite = await method.authorize({
+      site: SITE, accessToken: ACCESS, refreshToken: REFRESH, protocol: 'auto',
+      checkinSite: 'http://checkin.example.test'
+    }, {});
+    assert.equal(insecureCheckinSite.type, 'failed');
+    const crossOriginCheckinPath = await method.authorize({
+      site: SITE, accessToken: ACCESS, refreshToken: REFRESH, protocol: 'auto',
+      checkinSite: 'https://checkin.example.test',
+      checkinStatusUrl: `${SITE}/v2/checkin/status`
+    }, {});
+    assert.equal(crossOriginCheckinPath.type, 'failed');
     assert.equal(q.calls.length, 0);
   } finally { q.restore(); }
 });

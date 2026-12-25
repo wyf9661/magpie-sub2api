@@ -577,6 +577,54 @@ test('check-in claims only with exact finite success fields', async () => {
   assert.equal(Object.hasOwn(q.calls[1].init.headers, 'content-type'), false);
 });
 
+test('check-in site override moves check-in requests to the configured origin', async () => {
+  const CHECKIN = 'https://checkin.example.test';
+  const auth = nestedAuth({
+    checkinSite: `${CHECKIN}/`,
+    checkinFormat: 'custom',
+    checkinStatusPath: '/api/history',
+    checkinClaimPath: '/api/checkin'
+  });
+  const q = queue(
+    envelope({ checked_in: false, claimed: true, reward: 8 }),
+    envelope({ checked_in: true, claimed: true, reward: 8 })
+  );
+  const result = await checkinOnce(auth, { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'claimed');
+  assert.equal(result.credit, 8);
+  assert.deepEqual(q.calls.map((call) => `${call.init.method ?? 'GET'} ${call.url}`), [
+    `GET ${CHECKIN}/api/history`,
+    `POST ${CHECKIN}/api/checkin`
+  ]);
+  assert.equal(q.calls[0].init.headers.authorization, `Bearer ${TOKEN}`);
+});
+
+test('invalid checkinSite fails closed without any request', async () => {
+  const q = queue();
+  const result = await checkinOnce(nestedAuth({ checkinSite: 'http://checkin.example.test' }), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(q.calls.length, 0);
+});
+
+test('default check-in paths and 401 renewal follow checkinSite without moving the API origin', async () => {
+  const CHECKIN = 'https://checkin.example.test';
+  const q = queue(
+    rejection(401, { code: 1, message: 'token expired' }),
+    envelope({ access_token: NEW_TOKEN, refresh_token: NEW_REFRESH, expires_in: 3600, token_type: 'Bearer' }),
+    rejection(404, { code: 1, message: 'NOT_FOUND' }),
+    envelope(siteCheckinStatus({ checked_in: false, reward: 0 }))
+  );
+  const result = await checkinOnce(nestedAuth({ checkinSite: CHECKIN }), { fetchImpl: q.fetchImpl });
+  assert.equal(result.outcome, 'ineligible');
+  assert.deepEqual(q.calls.map((call) => call.url), [
+    `${CHECKIN}/api/v1/redeem/checkin/status`,
+    `${SITE}/api/v1/auth/refresh`,
+    `${CHECKIN}/api/v1/redeem/checkin/status`,
+    `${CHECKIN}/api/v1/redeem/checkin`
+  ]);
+  assert.equal(q.calls[2].init.headers.authorization, `Bearer ${NEW_TOKEN}`);
+});
+
 test('check-in 409 is done and 403 role/disabled are ineligible without extra POSTs', async () => {
   let q = queue(
     envelope(checkinStatus()),
