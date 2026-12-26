@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
+import { open, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import {
   ApiError, ID, MAX_SAVED_KEYS, apiBase, authenticatedRequest, checkinOnce, login, meta,
@@ -19,7 +19,7 @@ const SITE_NAME_PROMPT = {
   },
 }
 const MARKER = "@sub2api:"
-const MIGRATION_JOURNAL = "sub2api-migrations.json"
+const MIGRATION_JOURNAL = "sub2api-migrations.jsonl"
 const OPERATION_OPTIONS = [{ label: "读取现有 Key（只读）", value: "read" }]
 const PROTOCOL_OPTIONS = [
   { label: "自动（按站点分组）", value: "auto" },
@@ -1012,8 +1012,32 @@ async function registryDocument(directory, name) {
   throw new ApiError('invalid_registry', `Cannot read ${name} safely.`)
 }
 
+const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+const validAccountKey = key => nonEmpty(key) && !/[\u0000-\u001f\u007f]/.test(key) && PROVIDER_RE.test(key.split('#', 1)[0])
+
+function validMigrationIdentity(identity) {
+  if (!isObject(identity) || (identity.kind !== 'panel' && identity.kind !== 'direct') ||
+      typeof identity.site !== 'string' || !identity.site) return false
+  try { if (normalizeSite(identity.site) !== identity.site) return false } catch { return false }
+  if (identity.kind === 'direct') return Object.keys(identity).length === 3 && isDigest(identity.digest)
+  const hasUid = identity.userIdDigest !== undefined
+  const hasEmail = identity.emailDigest !== undefined
+  return (hasUid || hasEmail) && Object.keys(identity).length === 2 + Number(hasUid) + Number(hasEmail) &&
+    (!hasUid || isDigest(identity.userIdDigest)) && (!hasEmail || isDigest(identity.emailDigest))
+}
+
+function validMigrationEntry(sourceKey, entry) {
+  if (!validAccountKey(sourceKey) || !isObject(entry) || Object.keys(entry).length !== 3 ||
+      !nonEmpty(entry.providerId) || !PROVIDER_RE.test(entry.providerId) || sourceKey.split('#', 1)[0] === entry.providerId ||
+      (entry.providerId !== ID && !entry.providerId.startsWith(`${ID}-`)) ||
+      !validAccountKey(entry.targetKey) ||
+      (entry.targetKey !== entry.providerId && !entry.targetKey.startsWith(`${entry.providerId}#`)) ||
+      !validMigrationIdentity(entry.identity)) return false
+  return true
+}
+
 async function readMigrationJournal(directory) {
-  const empty = { version: 1, sources: {} }
+  const empty = { version: 2, sources: {} }
   if (!nonEmpty(directory)) return empty
   let raw
   try { raw = await readFile(join(directory, MIGRATION_JOURNAL), 'utf8') }
@@ -1021,53 +1045,43 @@ async function readMigrationJournal(directory) {
     if (error?.code === 'ENOENT') return empty
     throw new ApiError('invalid_registry', `Cannot read ${MIGRATION_JOURNAL} safely.`)
   }
-  let doc
-  try { doc = JSON.parse(raw) } catch { throw new ApiError('invalid_registry', `Cannot read ${MIGRATION_JOURNAL} safely.`) }
-  if (!isObject(doc) || !isObject(doc.sources)) {
+  if (!raw.endsWith("\n")) throw new ApiError('invalid_registry', `Cannot read ${MIGRATION_JOURNAL} safely.`)
+  const sources = Object.create(null)
+  try {
+    for (const line of raw.slice(0, -1).split("\n")) {
+      const doc = JSON.parse(line)
+      if (!isObject(doc) || Object.keys(doc).length !== 3 || doc.version !== 2 || !validMigrationEntry(doc.sourceKey, doc.entry)) {
+        throw new Error("invalid journal entry")
+      }
+      sources[doc.sourceKey] = doc.entry
+    }
+  } catch {
     throw new ApiError('invalid_registry', `Cannot read ${MIGRATION_JOURNAL} safely.`)
   }
-  return { version: 1, sources: doc.sources }
+  return { version: 2, sources }
 }
 
-// The journal is a nonsecret sidecar: it records which rival-prefix source
-// was migrated to which canonical account and its immutable identity, never
-// tokens, passwords or cookies. Writes merge under a short file lock and use
-// an atomic rename so concurrent hosts do not lose entries.
+// The private append-only journal records which
+// rival-prefix source was migrated to which canonical account and its
+// immutable identity, never tokens, passwords or cookies. Each record is a
+// single O_APPEND write, so concurrent hosts do not need a stale lock that
+// could be stolen after a process pause. A partial record fails closed.
 async function updateMigrationJournal(directory, sourceKey, entry) {
-  if (!nonEmpty(directory) || !nonEmpty(sourceKey) || !isObject(entry)) return
-  const lockPath = join(directory, `${MIGRATION_JOURNAL}.lock`)
-  const deadline = Date.now() + 2000
-  for (;;) {
-    let handle
-    try {
-      handle = await open(lockPath, 'wx')
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error
-      try {
-        const info = await stat(lockPath)
-        if (Date.now() - info.mtimeMs > 10_000) { await unlink(lockPath); continue }
-      } catch {}
-      if (Date.now() > deadline) throw new ApiError('migration_lock', 'Cannot update the migration journal safely.')
-      await new Promise(resolve => setTimeout(resolve, 25))
-      continue
-    }
-    try {
-      try { await handle.writeFile(String(process.pid)) } finally { await handle.close() }
-      const journal = await readMigrationJournal(directory)
-      journal.sources[sourceKey] = entry
-      const temp = join(directory, `${MIGRATION_JOURNAL}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`)
-      try {
-        await writeFile(temp, JSON.stringify(journal, null, 2))
-        await rename(temp, join(directory, MIGRATION_JOURNAL))
-      } catch (error) {
-        try { await unlink(temp) } catch {}
-        throw error
-      }
-    } finally {
-      try { await unlink(lockPath) } catch {}
-    }
-    return
+  if (!nonEmpty(directory) || !validMigrationEntry(sourceKey, entry)) {
+    throw new ApiError('invalid_registry', 'Invalid migration record.')
   }
+  const line = Buffer.from(`${JSON.stringify({ version: 2, sourceKey, entry })}\n`)
+  const handle = await open(join(directory, MIGRATION_JOURNAL), 'a', 0o600)
+  try {
+    await handle.chmod(0o600)
+    const { bytesWritten } = await handle.write(line)
+    if (bytesWritten !== line.length) throw new ApiError('invalid_registry', 'Incomplete migration record.')
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  const parent = await open(directory, 'r')
+  try { await parent.sync() } finally { await parent.close() }
 }
 
 function isMigratedSourceEntry(key, record, journalEntry) {
@@ -1146,15 +1160,20 @@ function authIdentityOf(auth) {
   const userId = rawUid !== undefined && rawUid !== null && String(rawUid) !== "" ? String(rawUid) : ""
   const email = normalizedLoginEmail(auth)
   if (!userId && !email) return null
-  return { kind: "panel", site, ...(userId ? { userId } : {}), ...(email ? { email } : {}) }
+  return {
+    kind: "panel",
+    site,
+    ...(userId ? { userIdDigest: secretDigest(`panel\n${site}\nuid\n${userId}`) } : {}),
+    ...(email ? { emailDigest: secretDigest(`panel\n${site}\nemail\n${email}`) } : {}),
+  }
 }
 
 function sameAuthIdentity(a, b) {
   const left = authIdentityOf(a), right = authIdentityOf(b)
   if (!left || !right || left.kind !== right.kind || left.site !== right.site) return false
   if (left.kind === "direct") return left.digest === right.digest
-  if (left.userId && right.userId) return left.userId === right.userId
-  return Boolean(left.email && right.email && left.email === right.email)
+  if (left.userIdDigest && right.userIdDigest) return left.userIdDigest === right.userIdDigest
+  return Boolean(left.emailDigest && right.emailDigest && left.emailDigest === right.emailDigest)
 }
 
 function identityMatches(record, stored) {
@@ -1162,8 +1181,8 @@ function identityMatches(record, stored) {
   const current = authIdentityOf(record)
   if (!current || current.kind !== stored.kind || current.site !== stored.site) return false
   if (current.kind === "direct") return Boolean(stored.digest) && current.digest === String(stored.digest)
-  if (current.userId && stored.userId) return current.userId === String(stored.userId)
-  return Boolean(current.email && stored.email && current.email === String(stored.email).trim().toLowerCase())
+  if (current.userIdDigest && stored.userIdDigest) return current.userIdDigest === String(stored.userIdDigest)
+  return Boolean(current.emailDigest && stored.emailDigest && current.emailDigest === String(stored.emailDigest))
 }
 
 // A migrated source may be treated as an alias only when a canonical copy has
@@ -1350,23 +1369,23 @@ async function migrateLegacySiteAuth(input, entry) {
   if (!entry?.records?.length || !entry.providerId) return
   const rivals = entry.records.filter(({ key }) => String(key).split('#', 1)[0] !== entry.providerId)
   if (!rivals.length) return
-  let journal
-  try { journal = await readMigrationJournal(input?.directory) }
-  catch { return }
   for (const { key: sourceKey, record } of rivals) {
-    if (isMigratedSourceEntry(sourceKey, record, journal.sources[sourceKey])) continue
     const identity = authIdentityOf(record)
     if (!identity) continue
     const targets = migrationTargets(entry.providerId, sourceKey)
     if (targets.includes(sourceKey)) continue
     try {
-      let migratedTarget = ''
       await client.lock({ path: { id: sourceKey } }, async current => {
         if (!current || authSite(current) !== entry.site || !isSub2ApiAuthKey(sourceKey, current)) return
         if (JSON.stringify(current) !== JSON.stringify(record)) return
         if (!identityMatches(current, identity)) return
+        // Another host may have migrated and signed out while this slot waited.
+        const journal = await readMigrationJournal(input.directory)
+        if (isMigratedSourceEntry(sourceKey, current, journal.sources[sourceKey])) return
         const body = { ...current, metadata: { ...(isObject(current.metadata) ? current.metadata : {}), providerId: entry.providerId } }
         for (const targetKey of targets) {
+          const migration = { providerId: entry.providerId, targetKey, identity }
+          if (!validMigrationEntry(sourceKey, migration)) throw new Error('Invalid migration record')
           let placed = false
           await client.lock({ path: { id: targetKey } }, async occupied => {
             if (occupied !== undefined) {
@@ -1376,7 +1395,6 @@ async function migrateLegacySiteAuth(input, entry) {
                 : String(targetKey).split('#', 1)[0] === entry.providerId
               if (canonical && sameAuthIdentity(occupied, current)) {
                 placed = true
-                migratedTarget = targetKey
               }
               return
             }
@@ -1384,20 +1402,17 @@ async function migrateLegacySiteAuth(input, entry) {
             await client.lock({ path: { id: targetKey } }, async saved => {
               if (JSON.stringify(saved) !== JSON.stringify(body)) return
               placed = true
-              migratedTarget = targetKey
             })
           })
-          if (placed) break
+          if (placed) {
+            await updateMigrationJournal(input.directory, sourceKey, migration)
+            return
+          }
         }
       })
-      if (migratedTarget) {
-        await updateMigrationJournal(input?.directory, sourceKey, {
-          providerId: entry.providerId,
-          targetKey: migratedTarget,
-          identity,
-        })
-      }
-    } catch { /* a lock it cannot take leaves the source in place; retried next load */ }
+    } catch {
+      throw new ApiError('invalid_registry', 'Cannot complete Sub2API migration safely.')
+    }
   }
 }
 
@@ -1822,5 +1837,5 @@ export const _internal = {
   modelRequest, runModelRequest, selectRouteForRequest, parseNamespacedApiId,
   savedApiKeys, catalogFromSources, safeMessage, MODEL_DEFAULTS,
   normalizeResponsesRequest, siteRegistry, siteAtSlot, ownPluginSpec, server,
-  authAliasMatches,
+  authAliasMatches, authIdentityOf, identityMatches, readMigrationJournal, updateMigrationJournal,
 }

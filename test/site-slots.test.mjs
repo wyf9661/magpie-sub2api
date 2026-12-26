@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { site00, site01, site02, site03 } from '../site-plugins.mjs';
@@ -9,6 +9,16 @@ import * as slots from '../site-plugins.mjs';
 import { _internal as pluginInternals } from '../index.mjs';
 
 const json = data => Response.json({ code: 0, data });
+
+async function readJournal(directory) {
+  const raw = await readFile(join(directory, 'sub2api-migrations.jsonl'), 'utf8');
+  const sources = {};
+  for (const line of raw.trim().split('\n')) {
+    const record = JSON.parse(line);
+    sources[record.sourceKey] = record.entry;
+  }
+  return { version: 2, sources };
+}
 
 const KEY = 'sk-slot-fixture-key';
 
@@ -747,13 +757,16 @@ test('migrated source stays an alias after canonical credentials rotate and the 
   assert.equal(hook.auth.provider, canonical);
   assert.equal(writes.length, 1);
   const copyKey = writes[0];
-  const journal = JSON.parse(await readFile(join(directory, 'sub2api-migrations.json'), 'utf8'));
+  const journal = await readJournal(directory);
   assert.deepEqual(Object.keys(journal.sources), [rival]);
   assert.equal(journal.sources[rival].targetKey, copyKey);
   assert.equal(journal.sources[rival].providerId, canonical);
-  assert.equal(journal.sources[rival].identity.email, 'two@example.test');
+  assert.equal(typeof journal.sources[rival].identity.emailDigest, 'string');
+  assert.equal(journal.sources[rival].identity.email, undefined);
+  assert.equal(journal.sources[rival].identity.userId, undefined);
+  assert.equal((await stat(join(directory, 'sub2api-migrations.jsonl'))).mode & 0o777, 0o600);
   const journalText = JSON.stringify(journal);
-  for (const forbidden of ['tok-one', 'tok-two', 'key-one', 'key-two', 'accessToken', 'refreshToken', 'password', 'checkinCookie', 'cookie']) {
+  for (const forbidden of ['tok-one', 'tok-two', 'key-one', 'key-two', 'two@example.test', 'accessToken', 'refreshToken', 'password', 'checkinCookie', 'cookie']) {
     assert.equal(journalText.includes(forbidden), false, forbidden);
   }
 
@@ -767,7 +780,7 @@ test('migrated source stays an alias after canonical credentials rotate and the 
   const fresh = await pluginInternals.server({ directory, client: second.client }, {}, 0);
   assert.equal(fresh.auth.provider, canonical);
   assert.deepEqual(secondWrites, []);
-  assert.deepEqual(JSON.parse(await readFile(join(directory, 'sub2api-migrations.json'), 'utf8')), journal);
+  assert.deepEqual(await readJournal(directory), journal);
   const fetchFor = (tokenId, email) => async url => {
     const path = new URL(String(url)).pathname;
     if (path === '/api/v1/auth/me') return json({ id: tokenId, email });
@@ -783,6 +796,94 @@ test('migrated source stays an alias after canonical credentials rotate and the 
   const saved = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
   assert.equal(saved[copyKey].metadata.accessToken, 'tok-two-rotated');
   assert.equal(saved[rival].metadata.accessToken, 'tok-two');
+});
+
+test('migration journal uses permissioned atomic appends under concurrent writers', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-journal-concurrent-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const entries = Array.from({ length: 32 }, (_, index) => ({
+    sourceKey: `sub2api-rival#${index}`,
+    entry: {
+      providerId: 'sub2api-site',
+      targetKey: `sub2api-site#${index}`,
+      identity: { kind: 'panel', site: 'https://example.test', emailDigest: `${String(index).padStart(2, '0')}${'a'.repeat(62)}` },
+    },
+  }));
+  await Promise.all(entries.map(({ sourceKey, entry }) => pluginInternals.updateMigrationJournal(directory, sourceKey, entry)));
+  const journal = await readJournal(directory);
+  assert.equal(Object.keys(journal.sources).length, entries.length);
+  assert.equal((await stat(join(directory, 'sub2api-migrations.jsonl'))).mode & 0o777, 0o600);
+  await writeFile(join(directory, 'sub2api-migrations.jsonl'), '{"version":2');
+  await assert.rejects(
+    () => pluginInternals.readMigrationJournal(directory),
+    /Cannot read sub2api-migrations\.jsonl safely/,
+  );
+});
+
+test('an existing empty or blank journal blocks source migration on reload', async t => {
+  const directory = await fixture(t);
+  const doc = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
+  const writes = [];
+  const { client } = mockHostClient(directory, doc, writes);
+  for (const text of ['', '\n', '\n\n']) {
+    await writeFile(join(directory, 'sub2api-migrations.jsonl'), text);
+    await assert.rejects(pluginInternals.server({ directory, client }, {}, 1), /Cannot read sub2api-migrations\.jsonl safely/);
+    assert.deepEqual(writes, []);
+  }
+});
+
+test('migration journal rejects malformed records before writing and on reload', async t => {
+  const directory = await fixture(t);
+  const path = join(directory, 'sub2api-migrations.jsonl');
+  const entry = { providerId: 'sub2api', targetKey: 'sub2api#two', identity: {
+    kind: 'panel', site: 'https://two.example.test', userIdDigest: 'a'.repeat(64),
+  } };
+  for (const [sourceKey, bad] of [
+    ['sub2api-other\n', entry],
+    ['sub2api-other', { ...entry, identity: { ...entry.identity, userIdDigest: 'A'.repeat(64) } }],
+    ['sub2api-other', { ...entry, identity: { ...entry.identity, email: 'private@example.test' } }],
+    ['sub2api-other', { ...entry, targetKey: 'sub2api#bad\n' }],
+  ]) {
+    await assert.rejects(pluginInternals.updateMigrationJournal(directory, sourceKey, bad), /migration/i);
+    await assert.rejects(stat(path), { code: 'ENOENT' });
+    await writeFile(path, JSON.stringify({ version: 2, sourceKey, entry: bad }) + '\n');
+    await assert.rejects(pluginInternals.readMigrationJournal(directory), /Cannot read/);
+    await rm(path);
+  }
+});
+
+test('a queued migration rechecks retirement after acquiring the source lock', async t => {
+  const directory = await fixture(t);
+  const doc = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
+  const writes = [];
+  const { client } = mockHostClient(directory, doc, writes);
+  const lock = client.auth.lock;
+  client.auth.lock = async (request, run) => {
+    const key = request.path.id;
+    if (key === 'sub2api#second') {
+      // Another host migrated the source and the user signed out while we waited.
+      await pluginInternals.updateMigrationJournal(directory, key, {
+        providerId: 'sub2api-two-example-test', targetKey: 'sub2api-two-example-test#second',
+        identity: pluginInternals.authIdentityOf(doc[key]),
+      });
+    }
+    return lock(request, run);
+  };
+  await pluginInternals.server({ directory, client }, {}, 1);
+  assert.deepEqual(writes, []);
+});
+
+test('migration does not report success when the retirement record cannot be persisted', async t => {
+  const directory = await fixture(t);
+  const doc = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
+  const { client } = mockHostClient(directory, doc, []);
+  const save = client.auth.set;
+  client.auth.set = async request => {
+    await save(request);
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(join(directory, 'sub2api-migrations.jsonl'));
+  };
+  await assert.rejects(pluginInternals.server({ directory, client }, {}, 1), /migration/i);
 });
 
 test('canonical sign-out and fresh host reload do not resurrect a migrated rival source', async t => {
@@ -863,7 +964,7 @@ test('migration target collision uses a deterministic fallback alias target', as
     assert.equal(saved[expectedTarget].metadata.loginEmail, 'two@example.test');
     assert.equal(saved[expectedTarget].metadata.providerId, canonical);
     assert.equal(saved[sourceKey].metadata.loginEmail, 'two@example.test');
-    const journal = JSON.parse(await readFile(join(directory, 'sub2api-migrations.json'), 'utf8'));
+    const journal = await readJournal(directory);
     assert.equal(journal.sources[sourceKey].targetKey, expectedTarget);
     const secondWrites = [];
     const second = mockHostClient(directory, saved, secondWrites);
@@ -902,7 +1003,7 @@ test('a hidden legacy sub2api#second source does not steal the canonical sub2api
   assert.equal(hook.auth.provider, 'sub2api');
   assert.equal(writes.length, 1);
   assert.match(writes[0], /^sub2api-two-example-test#second$/);
-  const journal = JSON.parse(await readFile(join(directory, 'sub2api-migrations.json'), 'utf8'));
+  const journal = await readJournal(directory);
   assert.equal(journal.sources['sub2api#second'].targetKey, writes[0]);
   const saved = JSON.parse(await readFile(join(directory, 'plugin-auth.json'), 'utf8'));
   const registry = await pluginInternals.siteRegistry(directory);
