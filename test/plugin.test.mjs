@@ -170,8 +170,13 @@ test('direct API key sign-in stores one key and never probes panel or check-in e
     assert.equal(result.metadata.authMode, 'api-key');
     assert.equal(JSON.stringify(result.metadata).includes(secret), false);
     assert.deepEqual(q.calls.map(call => new URL(String(call.input)).pathname), ['/v1/models']);
-    assert.deepEqual(await value.auth.usage(async () => result, {}, {}), { user: 'Direct A', plan: 'API Key 直连', balance: 'N/A', windows: [] });
-    assert.equal((await value.auth.checkin(async () => result, {}, {})).outcome, 'ineligible');
+    assert.deepEqual(await value.auth.usage(async () => result, {}, {}), {
+      user: 'Direct A', plan: 'API Key 直连', windows: [
+        { name: '累计用量', display: 'API Key 直连不可用' },
+        { name: '今日消费', display: 'API Key 直连不可用' },
+      ],
+    });
+    assert.equal((await value.auth.checkin(async () => result, {}, {})).outcome, 'inactive');
   } finally { q.restore(); }
 });
 
@@ -1070,9 +1075,12 @@ test('direct-only accounts answer usage and check-in locally with no network or 
   const q = mockFetch(new Response('must not be called', { status: 500 }));
   try {
     assert.deepEqual(await value.auth.usage(async () => auth, {}, {}),
-      { user: 'API Key 直连', plan: 'API Key 直连', balance: 'N/A', windows: [] });
+      { user: 'API Key 直连', plan: 'API Key 直连', windows: [
+        { name: '累计用量', display: 'API Key 直连不可用' },
+        { name: '今日消费', display: 'API Key 直连不可用' },
+      ] });
     const checked = await value.auth.checkin(async () => auth, {}, {});
-    assert.equal(checked.outcome, 'ineligible');
+    assert.equal(checked.outcome, 'inactive');
     assert.equal(q.calls.length, 0);
   } finally { q.restore(); }
 });

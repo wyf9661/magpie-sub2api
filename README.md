@@ -21,7 +21,7 @@
 
 - **账号级登录**：站点 + `accessToken`（+ 可选 `refreshToken`），也兼容上游的邮箱 + 密码登录，以及仅填 Key 的「API Key 直连」。
   AT 过期时使用 `refreshToken` 续期，并安全写回轮换后的 access/refresh token（在宿主 `auth.lock` 下重读并串行化，其他宿主已续期时直接采用新快照，不重复刷新）。续期结果在锁内立即写回，不等待后续 `/api/v1/keys` 完成，因此并发同账号的余额/签到/模型调用不会拿到已消费的旧 refresh token 并被误判为登录过期。
-- **API Key 直连（方法 3 / `API Key 直连`）**：只保存该 Key（metadata 只记录摘要，不写明文 Key），模型发现只请求同源的 `/v1/models`（可用 `modelsPath` 配置同源路径，如 `/api/v1/models` 等）；不登录面板、不调用 `/api/v1/*` 面板接口，不创建余额记录；`usage` 本地返回 `API Key 直连 / N/A`，`checkin` 返回 `ineligible`，不报错也不发请求；模型接口返回 401 时按 Key 错误原样返回，不会触发面板续期。面板账号的模型 Key 最终 401 会带 `X-Magpie-Sign-In: kept`，避免宿主误判为整个登录过期。
+- **API Key 直连（方法 3 / `API Key 直连`）**：只保存该 Key（metadata 只记录摘要，不写明文 Key），模型发现只请求同源的 `/v1/models`（可用 `modelsPath` 配置同源路径，如 `/api/v1/models` 等）；不登录面板、不调用 `/api/v1/*` 面板接口，不创建余额记录。用量卡隐藏余额字段，明确标注「累计用量：API Key 直连不可用」「今日消费：API Key 直连不可用」，并显示当前模型数量与样例；签到返回 inactive，不显示为异常或不支持状态。模型接口返回 401 时按 Key 错误原样返回，不会触发面板续期。面板账号的模型 Key 最终 401 会带 `X-Magpie-Sign-In: kept`，避免宿主误判为整个登录过期。
 - **余额**：默认 `GET /api/v1/auth/me`，按钱包余额而不是单个 Key；站点可配置同源余额查询路径。
 - **多 Key（只读）**：仅通过 `GET /api/v1/keys` 分页读取账号下已有 Key；每个 Key 的模型分别读取后合并。
   同一模型只暴露一个干净的模型 id（上游模型名，不带分组后缀）；请求按账号 metadata 的 `preferredGroups`

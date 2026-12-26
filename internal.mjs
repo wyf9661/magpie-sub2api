@@ -898,7 +898,7 @@ async function rereadCheckin(auth, opts, source) {
 }
 const doneFromStatus = (status) => withCredit({ outcome: 'done', message: 'Already checked in today.' }, creditValue(status.reward_amount));
 export async function checkinOnce(auth, opts = {}) {
-  if (isKeyOnlyAuth(auth)) return { outcome: 'ineligible', message: 'API Key 直连账号不支持签到。' };
+  if (isKeyOnlyAuth(auth)) return { outcome: 'inactive' };
   const site = credentials(auth).site;
   const format = meta(auth, 'checkinFormat');
   if (format === 'none') return { outcome: 'inactive', message: 'This site has no daily check-in activity.' };
@@ -999,12 +999,18 @@ export function isKeyOnlyAuth(auth) {
     (nonEmpty(creds.email) && typeof creds.password === 'string' && creds.password.length > 0);
   return !session && nonEmpty(authField(auth, 'key'));
 }
-function keyOnlyUsage(auth) {
+function keyOnlyUsage(auth, provider) {
   const name = authField(auth, 'accountName');
-  return { user: nonEmpty(name) ? name : 'API Key 直连', plan: 'API Key 直连', balance: 'N/A', windows: [] };
+  const windows = [
+    { name: '累计用量', display: 'API Key 直连不可用' },
+    { name: '今日消费', display: 'API Key 直连不可用' },
+  ];
+  const model = modelWindow(provider);
+  if (model) windows.push(model);
+  return { user: nonEmpty(name) ? name : 'API Key 直连', plan: 'API Key 直连', windows };
 }
 export async function usageOnce(auth, opts = {}) {
-  if (isKeyOnlyAuth(auth)) return keyOnlyUsage(auth);
+  if (isKeyOnlyAuth(auth)) return keyOnlyUsage(auth, opts.provider);
   const site = credentials(auth).site;
   const plan = usagePlan(auth, site);
   let target;

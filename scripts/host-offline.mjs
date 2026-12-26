@@ -271,9 +271,13 @@ try {
   const beforeLocal = hits.length
   const localUsage = await reloaded.rpc('usage', { provider, account: alpha.account })
   assert.equal(localUsage.plan, 'API Key 直连')
-  assert.equal(localUsage.balance, 'N/A')
+  assert.equal(localUsage.balance, '')
+  assert.deepEqual(localUsage.windows.slice(0, 2).map(({ name, display }) => ({ name, display })), [
+    { name: '累计用量', display: 'API Key 直连不可用' },
+    { name: '今日消费', display: 'API Key 直连不可用' },
+  ])
   const localCheckin = await reloaded.rpc('checkin', { provider, account: alpha.account })
-  assert.equal(localCheckin.outcome, 'ineligible')
+  assert.equal(localCheckin.outcome, 'inactive')
   // Only the host's own model listing for the account may touch the site;
   // nothing under the panel API is requested for a key-only account.
   assert.ok(hits.slice(beforeLocal).every(hit => !hit.path.startsWith('/api/v1/')), JSON.stringify(hits.slice(beforeLocal)))

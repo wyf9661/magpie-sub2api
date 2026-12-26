@@ -1484,15 +1484,23 @@ test('key-only accounts answer usage and check-in locally without a panel sessio
   };
   let calls = 0;
   const fetchImpl = async () => { calls += 1; throw new Error('key-only must not call the network'); };
-  const usage = await usageOnce(direct, { fetchImpl });
+  const usage = await usageOnce(direct, {
+    fetchImpl,
+    provider: { models: { 'model-a': {}, 'model-b': { name: 'Model B' } } },
+  });
   assert.equal(usage.plan, 'API Key 直连');
   assert.equal(usage.user, 'Direct One');
-  assert.equal(usage.balance, 'N/A');
-  assert.deepEqual(usage.windows, []);
+  assert.equal(usage.balance, undefined);
+  assert.deepEqual(usage.windows, [
+    { name: '累计用量', display: 'API Key 直连不可用' },
+    { name: '今日消费', display: 'API Key 直连不可用' },
+    { name: '模型', display: '2 个 · model-a、Model B' },
+  ]);
   assert.equal(usage.signIn, undefined);
   assert.equal(usage.error, undefined);
   const checkin = await checkinOnce(direct, { fetchImpl });
-  assert.equal(checkin.outcome, 'ineligible');
+  assert.equal(checkin.outcome, 'inactive');
+  assert.equal(checkin.message, undefined);
   assert.equal(checkin.signIn, undefined);
   assert.equal(calls, 0);
 
@@ -1500,7 +1508,11 @@ test('key-only accounts answer usage and check-in locally without a panel sessio
   const legacy = { type: 'api', key: 'legacy-key', metadata: { site: SITE, baseURL: `${SITE}/v1` } };
   const legacyUsage = await usageOnce(legacy, { fetchImpl });
   assert.equal(legacyUsage.plan, 'API Key 直连');
-  assert.equal(legacyUsage.balance, 'N/A');
-  assert.equal((await checkinOnce(legacy, { fetchImpl })).outcome, 'ineligible');
+  assert.equal(legacyUsage.balance, undefined);
+  assert.deepEqual(legacyUsage.windows.slice(0, 2), [
+    { name: '累计用量', display: 'API Key 直连不可用' },
+    { name: '今日消费', display: 'API Key 直连不可用' },
+  ]);
+  assert.equal((await checkinOnce(legacy, { fetchImpl })).outcome, 'inactive');
   assert.equal(calls, 0);
 });
