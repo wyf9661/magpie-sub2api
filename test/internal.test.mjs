@@ -1658,6 +1658,34 @@ test('key-only local usage refuses to attribute the same label to two direct acc
   assert.equal(ambiguousKeyOnlyUsage(unnamed('local-key-a'), [unnamed('local-key-a'), unnamed('local-key-a')]), false);
 });
 
+test('key-only local usage treats same-label direct keys as ambiguous even with a copied metadata key', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-direct-metadata-key-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'usage.jsonl');
+  await writeFile(path, JSON.stringify({
+    t: new Date().toISOString(), provider: 'sub2api-site', providerAccount: 'Shared Label',
+    status: 200, in: 100, out: 20, cache_read: 30, cache_write: 0,
+  }) + '\n');
+  const direct = key => ({
+    type: 'api', key,
+    metadata: {
+      site: SITE, authMode: 'api-key', protocol: 'responses',
+      accountName: 'Shared Label', email: 'Shared Label', key: 'stale-metadata-key',
+    },
+  });
+  const one = direct('local-key-one'), two = direct('local-key-two');
+  assert.equal(ambiguousKeyOnlyUsage(one, [one, two]), true);
+  const usage = await usageOnce(one, {
+    usagePath: path, usageProviderId: 'sub2api-site', provider: { models: { 'model-a': {} } },
+    usageAccounts: [one, two],
+  });
+  assert.deepEqual(usage.windows, [
+    { name: '累计用量', display: '本机用量无法按账号区分' },
+    { name: '今日消费', display: '本机用量无法按账号区分' },
+    { name: '模型', display: '1 个 · model-a' },
+  ]);
+});
+
 test('key-only local usage counts only the unique account label among site records', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'sub2api-direct-unique-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

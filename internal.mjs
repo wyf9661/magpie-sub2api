@@ -1027,11 +1027,19 @@ export function keyOnlyUsageLabel(auth) {
   if (nonEmpty(keyLabel)) return keyLabel;
   return 'API Key 直连';
 }
+// Local ledger rows carry only the providerAccount label, never which key
+// produced them. Identify distinct key-only accounts by their top-level
+// credential first (metadata.key is only a fallback and must not mask two
+// different direct keys), and keep any differing digest signal distinct so
+// same-label accounts fail closed as ambiguous instead of being summed.
 function directUsageIdentity(auth) {
-  const key = authField(auth, 'key');
-  if (nonEmpty(key)) return `key:${key}`;
-  const digest = authField(auth, 'directKeyDigest');
-  return nonEmpty(digest) ? `digest:${digest}` : '';
+  const source = isObject(auth) ? auth : {};
+  const metadata = isObject(source.metadata) ? source.metadata : {};
+  const key = nonEmpty(source.key) ? source.key : nonEmpty(metadata.key) ? metadata.key : '';
+  const digest = nonEmpty(metadata.directKeyDigest) ? metadata.directKeyDigest
+    : nonEmpty(source.directKeyDigest) ? source.directKeyDigest : '';
+  if (!key && !digest) return '';
+  return JSON.stringify([key, digest]);
 }
 // ambiguousKeyOnlyUsage reports whether more than one key-only account at
 // this site shares the current account's usage label. Local rows only carry
