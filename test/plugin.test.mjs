@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import * as pluginModule from '../index.mjs';
 import { _internal as pluginInternals } from '../index.mjs';
 import { MODEL_DEFAULTS } from '../models.mjs';
@@ -172,8 +175,8 @@ test('direct API key sign-in stores one key and never probes panel or check-in e
     assert.deepEqual(q.calls.map(call => new URL(String(call.input)).pathname), ['/v1/models']);
     assert.deepEqual(await value.auth.usage(async () => result, {}, {}), {
       user: 'Direct A', plan: 'API Key 直连', windows: [
-        { name: '累计用量', display: 'API Key 直连不可用' },
-        { name: '今日消费', display: 'API Key 直连不可用' },
+        { name: '累计用量', display: '本机用量记录不可用' },
+        { name: '今日消费', display: '本机用量记录不可用' },
       ],
     });
     assert.equal((await value.auth.checkin(async () => result, {}, {})).outcome, 'inactive');
@@ -1076,8 +1079,8 @@ test('direct-only accounts answer usage and check-in locally with no network or 
   try {
     assert.deepEqual(await value.auth.usage(async () => auth, {}, {}),
       { user: 'API Key 直连', plan: 'API Key 直连', windows: [
-        { name: '累计用量', display: 'API Key 直连不可用' },
-        { name: '今日消费', display: 'API Key 直连不可用' },
+        { name: '累计用量', display: '本机用量记录不可用' },
+        { name: '今日消费', display: '本机用量记录不可用' },
       ] });
     const checked = await value.auth.checkin(async () => auth, {}, {});
     assert.equal(checked.outcome, 'inactive');
@@ -1219,4 +1222,48 @@ test('per-account route caches stay isolated for two users of one site', async (
     assert.equal(calls[0].input.headers.get('authorization'), 'Bearer key-eleven');
     assert.equal(calls[1].input.headers.get('authorization'), 'Bearer key-twenty-two');
   } finally { q.restore(); }
+});
+
+test('usage passes current site records and guards same-label direct accounts from shared local totals', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-usage-site-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = new Date().toISOString();
+  const digest = (key) => createHash('sha256').update(key).digest('hex');
+  const direct = (key, label) => ({
+    type: 'api', key,
+    metadata: {
+      site: SITE, providerId: ID, authMode: 'api-key', apiKeyId: 'active', protocol: 'responses',
+      accountName: label, email: label, keyLabel: label, directKeyDigest: digest(key),
+    },
+  });
+  const first = direct('usage-key-one', 'Direct Label');
+  const second = direct('usage-key-two', 'Direct Label');
+  await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify({ sub2api: first }));
+  await writeFile(join(directory, 'usage.jsonl'), [
+    JSON.stringify({ t: now, provider: ID, providerAccount: 'Direct Label', status: 200, in: 100, out: 20, cache_read: 30, cache_write: 0 }),
+    JSON.stringify({ t: now, provider: ID, providerAccount: 'Other Label', status: 200, in: 999, out: 999 }),
+    JSON.stringify({ t: now, provider: 'other-provider', providerAccount: 'Direct Label', status: 200, in: 888, out: 888 }),
+  ].join('\n') + '\n');
+  const value = await pluginModule.default({ directory, client: { auth: { set: async () => {} } } });
+  assert.deepEqual(await value.auth.usage(async () => first, {}), {
+    user: 'Direct Label', plan: 'API Key 直连', windows: [
+      { name: '累计用量', display: '150 tokens · 1 次（本机记录）' },
+      { name: '今日消费', display: '150 tokens · 1 次（本机记录）' },
+    ],
+  });
+  // A second same-label direct account added while the host runs must flip
+  // the guard without needing a host reload or a stale registry snapshot.
+  await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify({ sub2api: first, 'sub2api#second': second }));
+  assert.deepEqual(await value.auth.usage(async () => first, {}), {
+    user: 'Direct Label', plan: 'API Key 直连', windows: [
+      { name: '累计用量', display: '本机用量无法按账号区分' },
+      { name: '今日消费', display: '本机用量无法按账号区分' },
+    ],
+  });
+  assert.deepEqual(await value.auth.usage(async () => second, {}), {
+    user: 'Direct Label', plan: 'API Key 直连', windows: [
+      { name: '累计用量', display: '本机用量无法按账号区分' },
+      { name: '今日消费', display: '本机用量无法按账号区分' },
+    ],
+  });
 });

@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { appendFile, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import {
   ID, ApiError, normalizeSite, normalizeEndpointPath, request, login, ensureSession,
   authenticatedRequest, checkinOnce, usageOnce, accountInfo, meta, readModelKey,
-  readKeyList, savedApiKeys, savedKeyRecords
+  keyOnlyUsageLabel, ambiguousKeyOnlyUsage, readKeyList, savedApiKeys, savedKeyRecords
 } from '../internal.mjs';
 
 const SITE = 'https://api.example.test';
@@ -1492,8 +1495,8 @@ test('key-only accounts answer usage and check-in locally without a panel sessio
   assert.equal(usage.user, 'Direct One');
   assert.equal(usage.balance, undefined);
   assert.deepEqual(usage.windows, [
-    { name: '累计用量', display: 'API Key 直连不可用' },
-    { name: '今日消费', display: 'API Key 直连不可用' },
+    { name: '累计用量', display: '本机用量记录不可用' },
+    { name: '今日消费', display: '本机用量记录不可用' },
     { name: '模型', display: '2 个 · model-a、Model B' },
   ]);
   assert.equal(usage.signIn, undefined);
@@ -1510,9 +1513,186 @@ test('key-only accounts answer usage and check-in locally without a panel sessio
   assert.equal(legacyUsage.plan, 'API Key 直连');
   assert.equal(legacyUsage.balance, undefined);
   assert.deepEqual(legacyUsage.windows.slice(0, 2), [
-    { name: '累计用量', display: 'API Key 直连不可用' },
-    { name: '今日消费', display: 'API Key 直连不可用' },
+    { name: '累计用量', display: '本机用量记录不可用' },
+    { name: '今日消费', display: '本机用量记录不可用' },
   ]);
   assert.equal((await checkinOnce(legacy, { fetchImpl })).outcome, 'inactive');
   assert.equal(calls, 0);
+});
+
+test('key-only accounts calculate local cumulative and Beijing-day usage from the ledger', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-direct-usage-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const row = (time, extra = {}) => JSON.stringify({
+    t: new Date(time).toISOString(), provider: 'sub2api-site', providerAccount: 'API Key 直连',
+    model: 'model-a', status: 200, in: 100, out: 20, cache_read: 30, cache_write: 0, ...extra,
+  });
+  await writeFile(join(directory, 'usage.jsonl'), [
+    row(now - 2 * 86_400_000),
+    row(now, { in: 200, out: 50, cache_read: 0 }),
+    row(now, { status: 503, handed_on: true, in: 999, out: 999 }),
+    row(now, { providerAccount: 'other-account', in: 700, out: 700 }),
+  ].join('\n') + '\n');
+  const direct = {
+    type: 'api', key: 'local-key',
+    metadata: { site: SITE, authMode: 'api-key', protocol: 'responses', accountName: 'API Key 直连' },
+  };
+  const usage = await usageOnce(direct, {
+    usagePath: join(directory, 'usage.jsonl'), usageProviderId: 'sub2api-site',
+    provider: { models: { 'model-a': {} } }, fetchImpl: async () => { throw new Error('no network'); },
+  });
+  assert.equal(usage.balance, undefined);
+  assert.deepEqual(usage.windows, [
+    { name: '累计用量', display: '400 tokens · 2 次（本机记录）' },
+    { name: '今日消费', display: '250 tokens · 1 次（本机记录）' },
+    { name: '模型', display: '1 个 · model-a' },
+  ]);
+});
+
+test('key-only local usage streams rows across chunks, skips malformed rows and refreshes when the file grows', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-direct-stream-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const path = join(directory, 'usage.jsonl');
+  const row = (time, extra = {}) => JSON.stringify({
+    t: new Date(time).toISOString(), provider: 'sub2api-site', providerAccount: 'API Key 直连',
+    model: 'model-a', status: 200, in: 100, out: 20, cache_read: 30, cache_write: 0, ...extra,
+  });
+  await writeFile(path, [
+    row(now - 2 * 86_400_000, { cache_write: 5, pad: 'x'.repeat(70 * 1024) }),
+    'not json {',
+    '[]',
+    '',
+    row(now, { status: 503, handed_on: true, in: 999, out: 999 }),
+    row(now, { providerAccount: 'other-account', in: 700, out: 700 }),
+    row(now, { in: 200, out: 50, cache_read: 0 }),
+    row(now - 86_400_000),
+  ].join('\n') + '\n');
+  const direct = {
+    type: 'api', key: 'local-key',
+    metadata: { site: SITE, authMode: 'api-key', protocol: 'responses', accountName: 'API Key 直连' },
+  };
+  const options = { usagePath: path, usageProviderId: 'sub2api-site', provider: { models: { 'model-a': {} } } };
+  const first = await usageOnce(direct, options);
+  assert.deepEqual(first.windows.slice(0, 2), [
+    { name: '累计用量', display: '555 tokens · 3 次（本机记录）' },
+    { name: '今日消费', display: '250 tokens · 1 次（本机记录）' },
+  ]);
+  await appendFile(path, row(now, { in: 10, out: 5, cache_read: 0 }) + '\n');
+  const second = await usageOnce(direct, options);
+  assert.deepEqual(second.windows.slice(0, 2), [
+    { name: '累计用量', display: '570 tokens · 4 次（本机记录）' },
+    { name: '今日消费', display: '265 tokens · 2 次（本机记录）' },
+  ]);
+});
+
+test('key-only local usage enforces the stat size limit before scanning rows', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-direct-limit-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const path = join(directory, 'usage.jsonl');
+  const row = JSON.stringify({
+    t: new Date(now).toISOString(), provider: 'sub2api-site', providerAccount: 'API Key 直连',
+    status: 200, in: 10, out: 5,
+  });
+  const content = row + '\n' + row + '\n';
+  await writeFile(path, content);
+  const direct = {
+    type: 'api', key: 'local-key',
+    metadata: { site: SITE, authMode: 'api-key', protocol: 'responses', accountName: 'API Key 直连' },
+  };
+  const base = { usagePath: path, usageProviderId: 'sub2api-site' };
+  const rejected = await usageOnce(direct, { ...base, usageMaxBytes: Buffer.byteLength(content) - 1 });
+  assert.deepEqual(rejected.windows.slice(0, 2), [
+    { name: '累计用量', display: '本机用量记录不可用' },
+    { name: '今日消费', display: '本机用量记录不可用' },
+  ]);
+  const accepted = await usageOnce(direct, { ...base, usageMaxBytes: Buffer.byteLength(content) });
+  assert.deepEqual(accepted.windows.slice(0, 2), [
+    { name: '累计用量', display: '30 tokens · 2 次（本机记录）' },
+    { name: '今日消费', display: '30 tokens · 2 次（本机记录）' },
+  ]);
+  // The default cap rejects an oversized sparse ledger from stat alone.
+  const huge = join(directory, 'huge.jsonl');
+  const handle = await open(huge, 'w');
+  try { await handle.truncate(128 * 1024 * 1024 + 1); } finally { await handle.close(); }
+  const oversized = await usageOnce(direct, { ...base, usagePath: huge });
+  assert.deepEqual(oversized.windows.slice(0, 2), [
+    { name: '累计用量', display: '本机用量记录不可用' },
+    { name: '今日消费', display: '本机用量记录不可用' },
+  ]);
+});
+
+test('key-only local usage refuses to attribute the same label to two direct accounts', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-direct-ambiguous-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const path = join(directory, 'usage.jsonl');
+  await writeFile(path, JSON.stringify({
+    t: new Date(now).toISOString(), provider: 'sub2api-site', providerAccount: 'API Key 直连',
+    status: 200, in: 100, out: 20, cache_read: 30, cache_write: 0,
+  }) + '\n');
+  const direct = key => ({
+    type: 'api', key,
+    metadata: { site: SITE, authMode: 'api-key', protocol: 'responses', accountName: 'API Key 直连', email: 'API Key 直连' },
+  });
+  const one = direct('local-key-one'), two = direct('local-key-two');
+  const base = { usagePath: path, usageProviderId: 'sub2api-site', provider: { models: { 'model-a': {} } },
+    usageAccounts: [one, two] };
+  for (const current of [one, two]) {
+    const usage = await usageOnce(current, base);
+    assert.deepEqual(usage.windows, [
+      { name: '累计用量', display: '本机用量无法按账号区分' },
+      { name: '今日消费', display: '本机用量无法按账号区分' },
+      { name: '模型', display: '1 个 · model-a' },
+    ]);
+  }
+  // Default display names derive one shared "API Key 直连" label too.
+  const unnamed = key => ({ type: 'api', key, metadata: { site: SITE, authMode: 'api-key', protocol: 'responses' } });
+  assert.equal(keyOnlyUsageLabel(unnamed('local-key-a')), 'API Key 直连');
+  assert.equal(keyOnlyUsageLabel({ type: 'api', key: 'k', accountId: 'who@example.test', metadata: { site: SITE } }), 'who@example.test');
+  assert.equal(keyOnlyUsageLabel({ type: 'api', key: 'k', metadata: { site: SITE, email: 'mail@example.test' } }), 'mail@example.test');
+  assert.equal(ambiguousKeyOnlyUsage(unnamed('local-key-a'), [unnamed('local-key-a'), unnamed('local-key-b')]), true);
+  assert.equal(ambiguousKeyOnlyUsage(unnamed('local-key-a'), [unnamed('local-key-a')]), false);
+  assert.equal(ambiguousKeyOnlyUsage(unnamed('local-key-a'), [unnamed('local-key-a'), unnamed('local-key-a')]), false);
+});
+
+test('key-only local usage counts only the unique account label among site records', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-direct-unique-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const path = join(directory, 'usage.jsonl');
+  const row = (label, extra = {}) => JSON.stringify({
+    t: new Date(now).toISOString(), provider: 'sub2api-site', providerAccount: label,
+    status: 200, in: 100, out: 20, cache_read: 30, cache_write: 0, ...extra,
+  });
+  await writeFile(path, [
+    row('Direct A'),
+    row('Direct B', { in: 500, out: 500 }),
+    row('API Key 直连', { in: 999, out: 999 }),
+  ].join('\n') + '\n');
+  const direct = label => ({
+    type: 'api', key: `key-${label}`,
+    metadata: { site: SITE, authMode: 'api-key', protocol: 'responses', accountName: label, email: label },
+  });
+  const usage = await usageOnce(direct('Direct A'), {
+    usagePath: path, usageProviderId: 'sub2api-site', provider: { models: { 'model-a': {} } },
+    usageAccounts: [direct('Direct A'), direct('Direct B')],
+  });
+  assert.deepEqual(usage.windows, [
+    { name: '累计用量', display: '150 tokens · 1 次（本机记录）' },
+    { name: '今日消费', display: '150 tokens · 1 次（本机记录）' },
+    { name: '模型', display: '1 个 · model-a' },
+  ]);
+  // The same unchanged file now answers the other unique label from the
+  // cached per-label aggregate without mixing the two accounts.
+  const other = await usageOnce(direct('Direct B'), {
+    usagePath: path, usageProviderId: 'sub2api-site', provider: { models: { 'model-a': {} } },
+    usageAccounts: [direct('Direct A'), direct('Direct B')],
+  });
+  assert.deepEqual(other.windows.slice(0, 2), [
+    { name: '累计用量', display: '1030 tokens · 1 次（本机记录）' },
+    { name: '今日消费', display: '1030 tokens · 1 次（本机记录）' },
+  ]);
 });

@@ -268,14 +268,26 @@ try {
     [...panelAccountKeys, alpha.account, beta.account].sort())
 
   // Key-only accounts answer usage/check-in locally: no panel call, no throw.
+  // The host's second direct account is not saved under a stale load-time
+  // snapshot: two direct accounts sharing "Same label" cannot be told apart
+  // in usage.jsonl, so their local windows refuse to aggregate.
   const beforeLocal = hits.length
   const localUsage = await reloaded.rpc('usage', { provider, account: alpha.account })
   assert.equal(localUsage.plan, 'API Key 直连')
   assert.equal(localUsage.balance, '')
   assert.deepEqual(localUsage.windows.slice(0, 2).map(({ name, display }) => ({ name, display })), [
-    { name: '累计用量', display: 'API Key 直连不可用' },
-    { name: '今日消费', display: 'API Key 直连不可用' },
+    { name: '累计用量', display: '本机用量无法按账号区分' },
+    { name: '今日消费', display: '本机用量无法按账号区分' },
   ])
+  await writeFile(join(directory, 'usage.jsonl'), [
+    JSON.stringify({ t: new Date().toISOString(), provider, providerAccount: 'Same label',
+      model: 'direct-model', status: 200, in: 100, out: 20, cache_read: 30, cache_write: 0 }),
+    JSON.stringify({ t: new Date().toISOString(), provider, providerAccount: 'Other label',
+      model: 'direct-model', status: 200, in: 900, out: 900 }),
+  ].join('\n') + '\n')
+  const stillAmbiguous = await reloaded.rpc('usage', { provider, account: alpha.account })
+  assert.deepEqual(stillAmbiguous.windows.slice(0, 2).map(({ display }) => display),
+    ['本机用量无法按账号区分', '本机用量无法按账号区分'])
   const localCheckin = await reloaded.rpc('checkin', { provider, account: alpha.account })
   assert.equal(localCheckin.outcome, 'inactive')
   // Only the host's own model listing for the account may touch the site;
@@ -287,6 +299,13 @@ try {
   now = await readAuth()
   assert.equal(now[beta.account], undefined)
   for (const key of [account, second.account, third.account, alpha.account]) assert.ok(now[key], key)
+  // Once the same-label sibling is gone, the surviving direct account is the
+  // only owner of the label and reads its own successful local rows again.
+  const uniqueUsage = await reloaded.rpc('usage', { provider, account: alpha.account })
+  assert.deepEqual(uniqueUsage.windows.slice(0, 2).map(({ name, display }) => ({ name, display })), [
+    { name: '累计用量', display: '150 tokens · 1 次（本机记录）' },
+    { name: '今日消费', display: '150 tokens · 1 次（本机记录）' },
+  ])
 
   // A fresh host reload keeps one provider id per site, lists every surviving
   // account with models, and each account's requests use its own credential.

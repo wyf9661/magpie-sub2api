@@ -1,4 +1,5 @@
 // Sub2API core lane for Magpie. No persistence, UI, or model-provider API-key logic.
+import { open, stat } from 'node:fs/promises';
 export const ID = 'sub2api';
 const LOGIN_PATH = '/api/v1/auth/login', REFRESH_PATH = '/api/v1/auth/refresh', ME_PATH = '/api/v1/auth/me';
 const CHECKIN_STATUS_PATH = '/api/v1/redeem/checkin/status', CHECKIN_PATH = '/api/v1/redeem/checkin';
@@ -6,6 +7,10 @@ const KEYS_PATH = '/api/v1/keys';
 const CRED_FIELDS = ['site', 'email', 'username', 'password', 'accessToken', 'refreshToken', 'expiresAt'];
 const DEFAULT_TIMEOUT = 10_000, CHECKIN_BUDGET = 24_000, USAGE_BUDGET = 24_000, KEYS_BUDGET = 20_000;
 const MAX_BODY = 2 * 1024 * 1024, KEYS_PAGE_SIZE = 100, KEYS_MAX_PAGES = 10;
+const LOCAL_USAGE_MAX_BYTES = 128 * 1024 * 1024;
+const LOCAL_USAGE_CHUNK_BYTES = 64 * 1024, LOCAL_USAGE_LINE_MAX_CHARS = 1024 * 1024;
+const LOCAL_USAGE_CACHE_LIMIT = 16, LOCAL_USAGE_CACHE_LABELS_LIMIT = 64, LOCAL_USAGE_CACHE = new Map();
+const LOCAL_USAGE_AMBIGUOUS = '本机用量无法按账号区分';
 export const MAX_SAVED_KEYS = 32;
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -999,18 +1004,202 @@ export function isKeyOnlyAuth(auth) {
     (nonEmpty(creds.email) && typeof creds.password === 'string' && creds.password.length > 0);
   return !session && nonEmpty(authField(auth, 'key'));
 }
-function keyOnlyUsage(auth, provider) {
+function localUsageDisplay(tokens, requests) {
+  return `${tokens} tokens · ${requests} 次（本机记录）`;
+}
+const BEIJING_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+function beijingDate(value) {
+  try { return BEIJING_DATE_FORMATTER.format(new Date(value)); } catch { return ''; }
+}
+// keyOnlyUsageLabel is the providerAccount label Magpie records for a
+// key-only account. The ledger filter and the same-label ambiguity guard use
+// this one derivation so they cannot drift apart.
+export function keyOnlyUsageLabel(auth) {
+  const accountId = auth?.accountId;
+  if (nonEmpty(accountId)) return accountId;
+  const email = authField(auth, 'email');
+  if (nonEmpty(email)) return email;
+  const accountName = authField(auth, 'accountName');
+  if (nonEmpty(accountName)) return accountName;
+  const keyLabel = authField(auth, 'keyLabel');
+  if (nonEmpty(keyLabel)) return keyLabel;
+  return 'API Key 直连';
+}
+function directUsageIdentity(auth) {
+  const key = authField(auth, 'key');
+  if (nonEmpty(key)) return `key:${key}`;
+  const digest = authField(auth, 'directKeyDigest');
+  return nonEmpty(digest) ? `digest:${digest}` : '';
+}
+// ambiguousKeyOnlyUsage reports whether more than one key-only account at
+// this site shares the current account's usage label. Local rows only carry
+// providerAccount, so summing them would merge those accounts.
+export function ambiguousKeyOnlyUsage(auth, accounts) {
+  if (!Array.isArray(accounts) || !isKeyOnlyAuth(auth)) return false;
+  const label = keyOnlyUsageLabel(auth);
+  const identities = new Set();
+  let anonymous = 0;
+  const tally = (account) => {
+    if (!isKeyOnlyAuth(account) || keyOnlyUsageLabel(account) !== label) return;
+    const identity = directUsageIdentity(account);
+    if (identity) identities.add(identity); else anonymous += 1;
+  };
+  for (const account of accounts) tally(account);
+  const current = directUsageIdentity(auth);
+  if (!current || !identities.has(current)) tally(auth);
+  return identities.size + anonymous > 1;
+}
+function rememberLocalUsage(key, entry) {
+  LOCAL_USAGE_CACHE.delete(key);
+  LOCAL_USAGE_CACHE.set(key, entry);
+  while (LOCAL_USAGE_CACHE.size > LOCAL_USAGE_CACHE_LIMIT) {
+    LOCAL_USAGE_CACHE.delete(LOCAL_USAGE_CACHE.keys().next().value);
+  }
+}
+const emptyUsageCounters = () => ({ totalTokens: 0, totalRequests: 0, todayTokens: 0, todayRequests: 0 });
+function localUsageMaxBytes(opts) {
+  const value = opts?.usageMaxBytes;
+  return Number.isSafeInteger(value) && value > 0 ? value : LOCAL_USAGE_MAX_BYTES;
+}
+// streamLocalUsage reads the ledger chunk by chunk, never retaining the whole
+// file: the initial stat enforces the byte cap before any read, and the read
+// loop enforces it again if the file grows meanwhile. Malformed rows and
+// overlong lines are skipped. The scan aggregates every providerAccount of
+// this provider (bounded) so another account's refresh can reuse the result
+// while the path, mtime and size are unchanged.
+async function streamLocalUsage(path, providerId, label, today, maxBytes) {
+  let info;
+  try { info = await stat(path); } catch { return null; }
+  if (!info.isFile() || !Number.isFinite(info.size) || info.size > maxBytes) return null;
+  let handle;
+  try { handle = await open(path, 'r'); } catch { return null; }
+  try {
+    const onDisk = await handle.stat();
+    if (!onDisk.isFile() || !Number.isFinite(onDisk.size) || onDisk.size > maxBytes) return null;
+    const cacheKey = `${path}\u0000${onDisk.mtimeMs}\u0000${onDisk.size}\u0000${providerId}\u0000${today}`;
+    const readCached = (entry) => {
+      if (!entry) return null;
+      const found = entry.counters.get(label);
+      if (found) return { ...found };
+      if (entry.overflow) return null;
+      const blank = emptyUsageCounters();
+      if (entry.counters.size < LOCAL_USAGE_CACHE_LABELS_LIMIT) entry.counters.set(label, blank);
+      return { ...blank };
+    };
+    const cachedEntry = LOCAL_USAGE_CACHE.get(cacheKey);
+    const cached = readCached(cachedEntry);
+    if (cached) {
+      rememberLocalUsage(cacheKey, cachedEntry);
+      return cached;
+    }
+    const counters = new Map([[label, emptyUsageCounters()]]);
+    const addCounters = (entry, row) => {
+      const tokens = ['in', 'out', 'cache_read', 'cache_write'].reduce((sum, key) => {
+        const value = Number(row?.[key]);
+        return sum + (Number.isFinite(value) && value > 0 ? value : 0);
+      }, 0);
+      entry.totalTokens += tokens;
+      entry.totalRequests += 1;
+      if (today && beijingDate(row.t) === today) {
+        entry.todayTokens += tokens;
+        entry.todayRequests += 1;
+      }
+    };
+    let overflow = false;
+    const processLine = (line) => {
+      if (!line) return;
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let row;
+      try { row = JSON.parse(trimmed); } catch { return; }
+      if (!isObject(row) || row.provider !== providerId || typeof row.providerAccount !== 'string' ||
+          !row.providerAccount || Number(row.status) !== 200 || row.handed_on === true) return;
+      let entry = counters.get(row.providerAccount);
+      if (!entry) {
+        if (counters.size >= LOCAL_USAGE_CACHE_LABELS_LIMIT) {
+          overflow = true;
+          if (row.providerAccount !== label) return;
+          entry = counters.get(label);
+        } else {
+          entry = emptyUsageCounters();
+          counters.set(row.providerAccount, entry);
+        }
+      }
+      addCounters(entry, row);
+    };
+    let pending = '', skipping = false;
+    const feed = (text) => {
+      let rest = text;
+      if (skipping) {
+        const nl = rest.indexOf('\n');
+        if (nl === -1) return;
+        skipping = false;
+        rest = rest.slice(nl + 1);
+      }
+      let start = 0;
+      for (;;) {
+        const nl = rest.indexOf('\n', start);
+        if (nl === -1) break;
+        const line = pending + rest.slice(start, nl);
+        pending = '';
+        if (line.length <= LOCAL_USAGE_LINE_MAX_CHARS) processLine(line);
+        start = nl + 1;
+      }
+      if (start < rest.length) {
+        pending += rest.slice(start);
+        if (pending.length > LOCAL_USAGE_LINE_MAX_CHARS) { pending = ''; skipping = true; }
+      }
+    };
+    const decoder = new TextDecoder();
+    const buffer = Buffer.allocUnsafe(LOCAL_USAGE_CHUNK_BYTES);
+    let totalBytes = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (!bytesRead) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) return null;
+      feed(decoder.decode(buffer.subarray(0, bytesRead), { stream: true }));
+    }
+    const tail = decoder.decode();
+    if (tail) feed(tail);
+    if (pending && !skipping) processLine(pending);
+    const entry = { counters, overflow };
+    rememberLocalUsage(cacheKey, entry);
+    return { ...counters.get(label) };
+  } catch { return null; } finally { try { await handle.close(); } catch {} }
+}
+async function localUsageWindows(auth, opts) {
+  const path = opts?.usagePath;
+  const providerId = opts?.usageProviderId;
+  if (!nonEmpty(path) || !nonEmpty(providerId)) return null;
+  if (ambiguousKeyOnlyUsage(auth, opts?.usageAccounts)) {
+    return [
+      { name: '累计用量', display: LOCAL_USAGE_AMBIGUOUS },
+      { name: '今日消费', display: LOCAL_USAGE_AMBIGUOUS },
+    ];
+  }
+  const counters = await streamLocalUsage(path, providerId, keyOnlyUsageLabel(auth),
+    beijingDate(Date.now()), localUsageMaxBytes(opts));
+  if (!counters) return null;
+  return [
+    { name: '累计用量', display: localUsageDisplay(counters.totalTokens, counters.totalRequests) },
+    { name: '今日消费', display: localUsageDisplay(counters.todayTokens, counters.todayRequests) },
+  ];
+}
+async function keyOnlyUsage(auth, provider, opts) {
   const name = authField(auth, 'accountName');
-  const windows = [
-    { name: '累计用量', display: 'API Key 直连不可用' },
-    { name: '今日消费', display: 'API Key 直连不可用' },
+  const windows = await localUsageWindows(auth, opts) || [
+    { name: '累计用量', display: '本机用量记录不可用' },
+    { name: '今日消费', display: '本机用量记录不可用' },
   ];
   const model = modelWindow(provider);
   if (model) windows.push(model);
   return { user: nonEmpty(name) ? name : 'API Key 直连', plan: 'API Key 直连', windows };
 }
 export async function usageOnce(auth, opts = {}) {
-  if (isKeyOnlyAuth(auth)) return keyOnlyUsage(auth, opts.provider);
+  if (isKeyOnlyAuth(auth)) return keyOnlyUsage(auth, opts.provider, opts);
   const site = credentials(auth).site;
   const plan = usagePlan(auth, site);
   let target;

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { open, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import {
-  ApiError, ID, MAX_SAVED_KEYS, apiBase, authenticatedRequest, checkinOnce, login, meta,
+  ApiError, ID, MAX_SAVED_KEYS, apiBase, authenticatedRequest, checkinOnce, isKeyOnlyAuth, login, meta,
   normalizeEndpointPath, normalizeSite, readKeyList, request, savedApiKeys, savedKeyRecords, sessionState, usageOnce,
 } from "./internal.mjs"
 import { MODEL_DEFAULTS, catalogFromSources } from "./models.mjs"
@@ -1767,8 +1767,23 @@ async function server(input, options = {}, slot = 0) {
       async usage(getAuth, provider, { signal } = {}) {
         const auth = await getAuth()
         if (!matchesSlot(auth)) return { error: conflict().message, windows: [] }
+        let usageAccounts
+        if (directory && isKeyOnlyAuth(auth)) {
+          try {
+            // Read the site's current records rather than the load-time
+            // snapshot: an account added in this host process still shares
+            // its providerAccount label in usage.jsonl.
+            const latest = await siteRegistry(directory)
+            const current = latest.find(item => item.providerId === providerId)
+            if (current && (!fixedSite || current.site === fixedSite)) {
+              usageAccounts = current.records.map(({ record }) => record)
+            }
+          } catch {}
+          if (!usageAccounts) usageAccounts = entry.records.map(({ record }) => record)
+        }
         return usageOnce(auth, {
-          signal, provider, lock: lockAccount, save: saveAccount,
+          signal, provider, usagePath: directory ? join(directory, 'usage.jsonl') : '',
+          usageProviderId: providerId, usageAccounts, lock: lockAccount, save: saveAccount,
         })
       },
 
