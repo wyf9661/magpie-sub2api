@@ -1183,6 +1183,27 @@ test('second account on a site inherits shared non-secret policy and never sibli
   });
 });
 
+test('re-login prompts show current site endpoints and keep them when left blank', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-prompt-hint-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test';
+  await sitePolicyFixture(directory, site, { modelsPath: '/models/custom' });
+  const hook = await site00({ directory });
+  const byKey = (method) => Object.fromEntries(method.prompts.map(prompt => [prompt.key, prompt]));
+  const at = byKey(hook.auth.methods.find(m => m.label === 'Sub2API 访问令牌（AT）'));
+  assert.equal(at.usagePath.placeholder, '/wallet/custom');
+  assert.match(at.usagePath.message, /留空保持不变/);
+  assert.equal(at.checkinSite.placeholder, 'https://checkin.example.test');
+  assert.match(at.checkinSite.message, /留空保持不变/);
+  assert.equal(at.checkinStatusPath.placeholder, '/checkin/status');
+  assert.match(at.checkinStatusPath.message, /留空保持不变/);
+  assert.equal(at.checkinClaimPath.placeholder, '/checkin/claim');
+  assert.match(at.checkinClaimPath.message, /留空保持不变/);
+  const direct = byKey(hook.auth.methods.find(m => m.label === 'API Key 直连'));
+  assert.equal(direct.modelsPath.placeholder, '/models/custom');
+  assert.match(direct.modelsPath.message, /留空保持不变/);
+});
+
 test('explicit shared policy fields override inherited site policy on a password sign-in', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'sub2api-policy-explicit-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

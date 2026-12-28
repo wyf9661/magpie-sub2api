@@ -1444,7 +1444,26 @@ async function server(input, options = {}, slot = 0) {
     (!meta(auth, 'providerId') || meta(auth, 'providerId') === providerId)
   const fixedSiteName = entrySiteName(entry, providerId)
   let runtimeProvider = null
-  const promptsForSite = (prompts) => fixedSite ? prompts.filter((prompt) => prompt.key !== "site") : prompts
+  const existingPolicy = fixedSite ? siteSharedPolicyFromRecords(entry.records, fixedSite, providerId) : {}
+  const KEEP_BLANK_LABELS = {
+    usagePath: "余额查询 URL/路径",
+    checkinSite: "签到站点地址",
+    checkinStatusPath: "签到状态 URL/路径",
+    checkinClaimPath: "签到领取 URL/路径",
+    modelsPath: "模型发现 URL/路径",
+  }
+  // Re-login must not look like starting over: show the site's current
+  // endpoint overrides and say that a blank answer keeps them (authorize
+  // inherits start.shared when the explicit answer is empty).
+  const promptsForSite = (prompts) => {
+    const list = fixedSite ? prompts.filter((prompt) => prompt.key !== "site") : prompts
+    if (!fixedSite) return list
+    return list.map((prompt) => {
+      const current = existingPolicy[prompt.key]
+      if (!nonEmpty(current)) return prompt
+      return { ...prompt, placeholder: current, message: `${KEEP_BLANK_LABELS[prompt.key] ?? prompt.message}（留空保持不变：${current}）` }
+    })
+  }
   let signingIn = false
   const conflict = () => new ApiError('site_changed', 'Sub2API 站点或账号已更改，请重新加载后再试。')
   const authClient = input?.client?.auth
