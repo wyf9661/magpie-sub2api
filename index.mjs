@@ -1842,10 +1842,8 @@ async function server(input, options = {}, slot = 0) {
           const headers = modelHeadersOf(auth)
           let modelsPath = "/v1/models", modelsRootRelative = false
           if (nonEmpty(metadata.modelsPath)) {
-            try {
-              modelsPath = normalizeEndpointPath(site, metadata.modelsPath)
-              modelsRootRelative = true
-            } catch {}
+            modelsPath = normalizeEndpointPath(site, metadata.modelsPath)
+            modelsRootRelative = true
           }
           const discovery = await discoverModelSources(site, keys, protocol, {
             signal, headers, modelsPath, rootRelative: modelsRootRelative,

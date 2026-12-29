@@ -360,6 +360,13 @@ test('provider.models rejects wrong envelopes and fetch failures instead of adve
   try {
     await assert.rejects(value.provider.models({ models: { stale: {} } }, { auth }), /模型列表读取失败/);
   } finally { invalid.restore(); }
+  const invalidPath = mockFetch();
+  try {
+    await assert.rejects(value.provider.models({ models: { stale: {} } }, {
+      auth: { ...auth, metadata: { ...auth.metadata, modelsPath: 'https://evil.example.test/models' } },
+    }), /模型列表读取失败/);
+    assert.equal(invalidPath.calls.length, 0);
+  } finally { invalidPath.restore(); }
   assert.deepEqual(await value.provider.models({ models: { stale: {} } }, { auth: null }), {});
   const q = mockFetch();
   try {
