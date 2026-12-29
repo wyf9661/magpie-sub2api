@@ -83,6 +83,27 @@ test('provider models restores legacy per-group model ids kept in providers.json
   });
 });
 
+test('invalid providers.json shapes fail closed instead of dropping legacy picks', async t => {
+  const directory = await fixture(t);
+  const first = await site00({ directory });
+  const auth = {
+    type: 'api', key: 'key-one',
+    metadata: {
+      site: 'https://one.example.test', protocol: 'auto', apiKeyId: 1,
+      apiKeys: [{ id: 1, key: 'key-one', usable: true, unlimited: true, remaining: 0, active: true, platform: 'openai', groupId: 1 }],
+    },
+  };
+  await withFetch(async () => Response.json({ object: 'list', data: [{ id: 'shared-model' }] }), async () => {
+    for (const value of [
+      { providers: 42 },
+      { providers: [{ id: 'sub2api', models: 'legacy-model' }] },
+    ]) {
+      await writeFile(join(directory, 'providers.json'), JSON.stringify(value));
+      await assert.rejects(first.provider.models({}, { auth }), /模型列表读取失败/);
+    }
+  });
+});
+
 test('delisted legacy model ids are not restored', async t => {
   const directory = await fixture(t);
   const aliasId = 'shared-model@sub2api:g1:k1';
