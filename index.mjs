@@ -660,6 +660,7 @@ async function discoverModelSources(site, keys, protocol, opts = {}) {
   const timeout = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(15_000) : undefined
   const signal = timeout && opts.signal ? AbortSignal.any([opts.signal, timeout]) : opts.signal ?? timeout
   const sources = []
+  let failures = 0
   let index = 0
   const modelsPath = opts.modelsPath || "/v1/models"
   const rootRelative = opts.rootRelative === true
@@ -682,19 +683,20 @@ async function discoverModelSources(site, keys, protocol, opts = {}) {
         })
       } catch (error) {
         if (opts.signal?.aborted) throw error
+        failures++
       }
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, usable.length) }, worker))
-  return sources
+  return { sources, complete: failures === 0 }
 }
 
 async function buildModelRoutes(site, keys, protocol, opts = {}) {
   if (keys.filter((key) => key.usable).length < 2) return {}
   try {
-    const sources = await discoverModelSources(site, keys, protocol, opts)
-    if (!sources.length) return {}
-    return catalogFromSources(sources, { apiUrl: apiBase(site), groupPreference: opts.groupPreference }).routes
+    const discovery = await discoverModelSources(site, keys, protocol, opts)
+    if (!discovery.complete || !discovery.sources.length) return {}
+    return catalogFromSources(discovery.sources, { apiUrl: apiBase(site), groupPreference: opts.groupPreference }).routes
   } catch {
     return {}
   }
@@ -1837,18 +1839,23 @@ async function server(input, options = {}, slot = 0) {
               modelsRootRelative = true
             } catch {}
           }
-          const sources = await discoverModelSources(site, keys, protocol, {
+          const discovery = await discoverModelSources(site, keys, protocol, {
             signal, headers, modelsPath, rootRelative: modelsRootRelative,
           })
-          if (!sources.length) throw new Error("no model source")
+          if (!discovery.complete || !discovery.sources.length) throw new Error("model discovery incomplete")
+          const sources = discovery.sources
           const legacyIds = await providerKeptModelIds(directory, providerId)
           const catalog = catalogFromSources(sources, {
             apiUrl: apiBase(site), groupPreference: preferredGroupsOf(effectiveAuth), legacyIds,
           })
-          // A successful, valid empty catalog is authoritative; a failed
-          // discovery above remains an error so the host can retain its last
-          // published catalog and retry later.
-          if (!catalog.models) return {}
+          // A successful, valid empty catalog is authoritative. A non-empty
+          // source that yielded no valid model IDs is a schema failure, and a
+          // partial key discovery is never allowed to clear the old catalog.
+          const nonemptySource = sources.some(source => Array.isArray(source.items) && source.items.length > 0)
+          if (!catalog.models) {
+            if (nonemptySource) throw new Error("model catalog contained no valid models")
+            return {}
+          }
           rememberRoutes(effectiveAuth, catalog.routes)
           return catalog.models
         } catch {

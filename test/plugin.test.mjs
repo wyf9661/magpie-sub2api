@@ -339,6 +339,27 @@ test('provider.models rejects wrong envelopes and fetch failures instead of adve
     assert.deepEqual(await value.provider.models({ models: { stale: {} } }, { auth }), {});
     assert.equal(empty.calls.length, 1);
   } finally { empty.restore(); }
+  const multi = {
+    ...auth,
+    key: MODEL_KEY,
+    metadata: {
+      ...auth.metadata,
+      apiKeys: [
+        { id: 1, key: MODEL_KEY, usable: true },
+        { id: 2, key: MODEL_KEY_TWO, usable: true },
+      ],
+      apiKeyId: 1,
+    },
+  };
+  const partial = mockFetch(envelope([]), new Response('temporary failure', { status: 503 }));
+  try {
+    await assert.rejects(value.provider.models({ models: { stale: {} } }, { auth: multi }), /模型列表读取失败/);
+    assert.equal(partial.calls.length, 2);
+  } finally { partial.restore(); }
+  const invalid = mockFetch(envelope([{}]));
+  try {
+    await assert.rejects(value.provider.models({ models: { stale: {} } }, { auth }), /模型列表读取失败/);
+  } finally { invalid.restore(); }
   assert.deepEqual(await value.provider.models({ models: { stale: {} } }, { auth: null }), {});
   const q = mockFetch();
   try {
