@@ -294,6 +294,39 @@ test('masked model keys keep cached keys while an explicitly unusable list clear
   } finally { q.restore(); }
 });
 
+test('non-authoritative key refresh cannot publish a cached key as an empty catalog', async () => {
+  const cached = savedKeyRecords([{
+    id: 11, key: MODEL_KEY, platform: 'anthropic', groupId: 1, groupName: 'Group One',
+    unlimited: true, remaining: 0
+  }], 11);
+  const auth = panelAuth({ key: MODEL_KEY }, {
+    site: `${SITE}/partial-empty-catalog`, apiKeyId: 11, apiPlatform: 'anthropic', apiKeys: cached
+  });
+  const { value, saves } = await hooks();
+  const q = mockFetch(rejection(503, { code: 1, message: 'keys unavailable' }), list([]));
+  try {
+    await assert.rejects(value.provider.models({}, { auth }), /模型列表读取失败/);
+    assert.equal(q.calls.length, 2);
+    assert.equal(saves.length, 0);
+  } finally { q.restore(); }
+});
+
+test('authoritative model discovery may return an empty catalog', async () => {
+  const cached = savedKeyRecords([{
+    id: 11, key: MODEL_KEY, platform: 'anthropic', groupId: 1, groupName: 'Group One',
+    unlimited: true, remaining: 0
+  }], 11);
+  const auth = panelAuth({ key: MODEL_KEY }, {
+    site: `${SITE}/authoritative-empty-catalog`, apiKeyId: 11, apiPlatform: 'anthropic', apiKeys: cached
+  });
+  const { value } = await hooks();
+  const q = mockFetch(keysPage([keyItem({ id: 11, key: MODEL_KEY })]), list([]));
+  try {
+    assert.deepEqual(await value.provider.models({}, { auth }), {});
+    assert.equal(q.calls.length, 2);
+  } finally { q.restore(); }
+});
+
 test('partial or invalid key lists retain the cached snapshot without auth writes', async () => {
   const cached = savedKeyRecords([{
     id: 11, key: MODEL_KEY, platform: 'anthropic', groupId: 1, groupName: 'Group One',
