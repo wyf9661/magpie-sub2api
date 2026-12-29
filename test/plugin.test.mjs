@@ -324,6 +324,11 @@ test('provider.models rejects wrong envelopes and fetch failures instead of adve
       assert.equal(q.calls.length, 1);
     } finally { q.restore(); }
   }
+  const empty = mockFetch(envelope([]));
+  try {
+    assert.deepEqual(await value.provider.models({ models: { stale: {} } }, { auth }), {});
+    assert.equal(empty.calls.length, 1);
+  } finally { empty.restore(); }
   assert.deepEqual(await value.provider.models({ models: { stale: {} } }, { auth: null }), {});
   const q = mockFetch();
   try {
