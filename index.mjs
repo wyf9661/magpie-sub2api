@@ -1201,10 +1201,16 @@ async function providerKeptModelIds(directory, providerId) {
   if (!directory || !providerId) return []
   try {
     const parsed = JSON.parse(await readFile(join(directory, "providers.json"), "utf8"))
-    const providers = Array.isArray(parsed?.providers) ? parsed.providers
-      : isObject(parsed?.providers) ? Object.values(parsed.providers) : []
+    const rawProviders = parsed?.providers
+    if (rawProviders === undefined || rawProviders === null) return []
+    const providers = Array.isArray(rawProviders) ? rawProviders
+      : isObject(rawProviders) ? Object.values(rawProviders) : null
+    if (!providers) throw new Error("invalid providers registry")
     const record = providers.find((item) => item && item.id === providerId)
     if (!record) return []
+    if (record.models !== undefined && record.models !== null && !Array.isArray(record.models)) {
+      throw new Error("invalid provider model picks")
+    }
     return (Array.isArray(record.models) ? record.models : [])
       .filter((id) => typeof id === "string" && id)
   } catch (error) {
@@ -1818,8 +1824,10 @@ async function server(input, options = {}, slot = 0) {
         const site = siteOf(auth), protocol = protocolChoice(meta(auth, "protocol"))
         if (!site) throw new Error("Sub2API 站点缺失，请重新登录")
         let keys = savedApiKeys(auth), effectiveAuth = auth
+        let authoritativeKeyCatalog = true
         if (hasPanelAuth(auth)) {
           const synced = await syncPanelKeys(auth, { signal, lock: lockAccount, save: saveAccount, flights: syncFlights })
+          authoritativeKeyCatalog = synced.authoritative === true
           keys = synced.keys
           effectiveAuth = synced.auth
           if (!keys.some((key) => key.usable)) {
@@ -1853,7 +1861,7 @@ async function server(input, options = {}, slot = 0) {
           // partial key discovery is never allowed to clear the old catalog.
           const nonemptySource = sources.some(source => Array.isArray(source.items) && source.items.length > 0)
           if (!catalog.models) {
-            if (nonemptySource) throw new Error("model catalog contained no valid models")
+            if (nonemptySource || !authoritativeKeyCatalog) throw new Error("model catalog contained no valid models")
             return {}
           }
           rememberRoutes(effectiveAuth, catalog.routes)
