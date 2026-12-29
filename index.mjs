@@ -1205,7 +1205,10 @@ async function providerKeptModelIds(directory, providerId) {
     if (!record) return []
     return (Array.isArray(record.models) ? record.models : [])
       .filter((id) => typeof id === "string" && id)
-  } catch { return [] }
+  } catch (error) {
+    if (error?.code === "ENOENT") return []
+    throw error
+  }
 }
 
 function isSub2ApiAuthKey(key, record) {
