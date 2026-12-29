@@ -1202,13 +1202,13 @@ async function providerKeptModelIds(directory, providerId) {
   try {
     const parsed = JSON.parse(await readFile(join(directory, "providers.json"), "utf8"))
     const rawProviders = parsed?.providers
-    if (rawProviders === undefined || rawProviders === null) return []
+    if (rawProviders === undefined) return []
     const providers = Array.isArray(rawProviders) ? rawProviders
       : isObject(rawProviders) ? Object.values(rawProviders) : null
     if (!providers) throw new Error("invalid providers registry")
     const record = providers.find((item) => item && item.id === providerId)
     if (!record) return []
-    if (record.models !== undefined && record.models !== null && !Array.isArray(record.models)) {
+    if (record.models !== undefined && !Array.isArray(record.models)) {
       throw new Error("invalid provider model picks")
     }
     return (Array.isArray(record.models) ? record.models : [])

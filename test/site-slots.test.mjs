@@ -96,7 +96,9 @@ test('invalid providers.json shapes fail closed instead of dropping legacy picks
   await withFetch(async () => Response.json({ object: 'list', data: [{ id: 'shared-model' }] }), async () => {
     for (const value of [
       { providers: 42 },
+      { providers: null },
       { providers: [{ id: 'sub2api', models: 'legacy-model' }] },
+      { providers: [{ id: 'sub2api', models: null }] },
     ]) {
       await writeFile(join(directory, 'providers.json'), JSON.stringify(value));
       await assert.rejects(first.provider.models({}, { auth }), /模型列表读取失败/);
