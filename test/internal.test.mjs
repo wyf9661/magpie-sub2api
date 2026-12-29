@@ -205,6 +205,13 @@ test('request rejects non-2xx, malformed envelopes and HTML without raw server t
     return true;
   });
 
+  q = queue(rejection(200, { error: { message: raw }, data: [] }));
+  await assert.rejects(request(SITE, '/api/v1/models', { fetchImpl: q.fetchImpl, format: 'openai' }), (error) => {
+    assertSafe(error, ['RAW-SERVER-MARKER']);
+    assert.equal(error.code, 'api_error');
+    return true;
+  });
+
   q = queue(new Response('<html>RAW-SERVER-MARKER</html>', {
     status: 200, headers: { 'content-type': 'text/html' }
   }));

@@ -292,7 +292,10 @@ export async function request(site, path, opts = {}) {
     if (!parsed) throw new ApiError('invalid_response', 'The server returned an invalid response.', { status, reason: 'malformed' });
     const serverCode = Number.isInteger(parsed.code) ? parsed.code : undefined;
     if (opts.format === 'openai') {
-      if (Object.hasOwn(parsed, 'code') && parsed.code !== 0) throw new ApiError('api_error', 'The server rejected the request.', { status, serverCode, reason: serverReason(parsed) || 'rejected' });
+      if (parsed.success === false || parsed.error !== undefined && parsed.error !== null ||
+          Object.hasOwn(parsed, 'code') && parsed.code !== 0) {
+        throw new ApiError('api_error', 'The server rejected the request.', { status, serverCode, reason: serverReason(parsed) || 'rejected' });
+      }
       if (!Array.isArray(parsed.data)) {
         throw new ApiError('invalid_response', 'The server returned an invalid model list.', { status, reason: 'malformed' });
       }
