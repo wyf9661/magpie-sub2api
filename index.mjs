@@ -1842,7 +1842,10 @@ async function server(input, options = {}, slot = 0) {
           const catalog = catalogFromSources(sources, {
             apiUrl: apiBase(site), groupPreference: preferredGroupsOf(effectiveAuth), legacyIds,
           })
-          if (!catalog.models) throw new Error("no models")
+          // A successful, valid empty catalog is authoritative; a failed
+          // discovery above remains an error so the host can retain its last
+          // published catalog and retry later.
+          if (!catalog.models) return {}
           rememberRoutes(effectiveAuth, catalog.routes)
           return catalog.models
         } catch {
