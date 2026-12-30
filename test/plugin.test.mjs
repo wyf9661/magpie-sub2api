@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as pluginModule from '../index.mjs';
@@ -17,6 +17,7 @@ const REFRESH = 'synthetic.jwt.refresh.value';
 const MODEL_KEY = 'sk-synthetic-model-key-one';
 const MODEL_KEY_TWO = 'sk-synthetic-model-key-two';
 const KEY_NAME_SECRET = 'do-not-echo-key-name-SYNTHETIC';
+const OFFICIAL_SUB2API_ICON = 'https://raw.githubusercontent.com/Wei-Shaw/sub2api/07309401b38b37b62a89d184bf4b4094eb3efc71/assets/logo.svg';
 
 function envelope(data) {
   return new Response(JSON.stringify({ code: 0, data }), {
@@ -112,6 +113,13 @@ test('index exports only the default factory and a non-callable _internal helper
   assert.equal(typeof pluginInternals, 'object');
   assert.deepEqual(Object.keys(pluginModule).sort(), ['_internal', 'default']);
   assert.equal(pluginModule._internal.MODEL_DEFAULTS, MODEL_DEFAULTS);
+});
+
+test('Magpie marketplace and provider icons use the pinned official Sub2API logo', async () => {
+  const packageJSON = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(packageJSON.magpie.icon, OFFICIAL_SUB2API_ICON);
+  const { value } = await hooks();
+  assert.equal(value.auth.icon, OFFICIAL_SUB2API_ICON);
 });
 
 test('own-plugin spec matching accepts both repository names and rejects forks', () => {

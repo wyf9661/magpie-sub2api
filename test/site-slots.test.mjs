@@ -235,7 +235,8 @@ test('named site slots expose one independent Sub2API provider per configured si
   assert.equal(add.auth.provider, 'sub2api-add');
   assert.equal(first.auth.single, false);
   assert.equal(second.auth.single, false);
-  assert.match(first.auth.icon, /^data:image\/svg\+xml,/);
+  const officialIcon = 'https://raw.githubusercontent.com/Wei-Shaw/sub2api/07309401b38b37b62a89d184bf4b4094eb3efc71/assets/logo.svg';
+  assert.equal(first.auth.icon, officialIcon);
   assert.equal(first.auth.icon, second.auth.icon);
   assert.equal(first.config && typeof first.config, 'function');
   const config = { provider: {} };

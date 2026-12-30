@@ -29,6 +29,7 @@
   ],
   "magpie": {
     "name": "Sub2API",
+    "icon": "https://raw.githubusercontent.com/Wei-Shaw/sub2api/07309401b38b37b62a89d184bf4b4094eb3efc71/assets/logo.svg",
     "summary": {
       "zh": "Sub2API 账号级接入：访问令牌登录、钱包余额、全部 API Key 与分组感知的模型路由。",
       "en": "Sub2API account-level provider: access-token sign-in, wallet balance, all API keys and group-aware routing."

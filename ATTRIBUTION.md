@@ -18,3 +18,11 @@ Copyright (c) 2026 the upstream contributors. Licensed under the MIT License (se
      "sign-in required" instead of "site URL invalid".
 
 Unchanged: key sync, group-aware model IDs, `/v1/usage` windows, balance, check-in hook.
+
+## Third-party icon
+
+The provider and Magpie marketplace icons use the official Sub2API logo, unchanged, from
+[`Wei-Shaw/sub2api/assets/logo.svg`](https://github.com/Wei-Shaw/sub2api/blob/07309401b38b37b62a89d184bf4b4094eb3efc71/assets/logo.svg)
+at upstream commit `07309401b38b37b62a89d184bf4b4094eb3efc71` (Git blob
+`aae9dae91354303488a6b186493a0220818222fc`). The upstream repository is licensed under LGPL-3.0; see its
+[LICENSE](https://github.com/Wei-Shaw/sub2api/blob/07309401b38b37b62a89d184bf4b4094eb3efc71/LICENSE).
