@@ -226,13 +226,3 @@ export function catalogFromSources(sources, options = {}) {
 export function modelsFromSources(sources, options = {}) {
   return buildCatalog(sources, options).models
 }
-
-export function modelsFromList(payload, options = {}) {
-  const data = Array.isArray(payload) ? payload : Array.isArray(payload?.data) ? payload.data : null
-  if (!data) return null
-  return modelsFromSources([{
-    items: data,
-    npm: options.npm || "@ai-sdk/openai-compatible",
-    keyId: options.keyId,
-  }], { ...options, namespace: false })
-}

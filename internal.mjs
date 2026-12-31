@@ -1007,11 +1007,22 @@ export function isKeyOnlyAuth(auth) {
 function localUsageDisplay(tokens, requests) {
   return `${tokens} tokens · ${requests} 次（本机记录）`;
 }
-const BEIJING_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-});
-function beijingDate(value) {
-  try { return BEIJING_DATE_FORMATTER.format(new Date(value)); } catch { return ''; }
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+const BEIJING_DAY_MS = 86_400_000;
+const beijingDays = new Map();
+export function beijingDate(value) {
+  // Asia/Shanghai is a fixed UTC+8 offset (no DST since 1991). Compute the
+  // day number, then memoize its YYYY-MM-DD string: usage logs have many rows
+  // on the same day and the previous Intl formatter dominated a large scan.
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  if (!Number.isFinite(ms)) return '';
+  const day = Math.floor((ms + BEIJING_OFFSET_MS) / BEIJING_DAY_MS);
+  const hit = beijingDays.get(day);
+  if (hit !== undefined) return hit;
+  let out;
+  try { out = new Date(day * BEIJING_DAY_MS).toISOString().slice(0, 10); } catch { return ''; }
+  if (beijingDays.size < 128) beijingDays.set(day, out);
+  return out;
 }
 // keyOnlyUsageLabel is the providerAccount label Magpie records for a
 // key-only account. The ledger filter and the same-label ambiguity guard use
@@ -1081,21 +1092,28 @@ async function streamLocalUsage(path, providerId, label, today, maxBytes) {
   let info;
   try { info = await stat(path); } catch { return null; }
   if (!info.isFile() || !Number.isFinite(info.size) || info.size > maxBytes) return null;
+  const readCached = (entry) => {
+    if (!entry) return null;
+    const found = entry.counters.get(label);
+    if (found) return { ...found };
+    if (entry.overflow) return null;
+    const blank = emptyUsageCounters();
+    if (entry.counters.size < LOCAL_USAGE_CACHE_LABELS_LIMIT) entry.counters.set(label, blank);
+    return { ...blank };
+  };
+  const keyFor = (mtimeMs, size) => `${path}\u0000${mtimeMs}\u0000${size}\u0000${providerId}\u0000${today}`;
+  const earlyKey = keyFor(info.mtimeMs, info.size);
+  const early = readCached(LOCAL_USAGE_CACHE.get(earlyKey));
+  if (early) {
+    rememberLocalUsage(earlyKey, LOCAL_USAGE_CACHE.get(earlyKey));
+    return early;
+  }
   let handle;
   try { handle = await open(path, 'r'); } catch { return null; }
   try {
     const onDisk = await handle.stat();
     if (!onDisk.isFile() || !Number.isFinite(onDisk.size) || onDisk.size > maxBytes) return null;
-    const cacheKey = `${path}\u0000${onDisk.mtimeMs}\u0000${onDisk.size}\u0000${providerId}\u0000${today}`;
-    const readCached = (entry) => {
-      if (!entry) return null;
-      const found = entry.counters.get(label);
-      if (found) return { ...found };
-      if (entry.overflow) return null;
-      const blank = emptyUsageCounters();
-      if (entry.counters.size < LOCAL_USAGE_CACHE_LABELS_LIMIT) entry.counters.set(label, blank);
-      return { ...blank };
-    };
+    const cacheKey = keyFor(onDisk.mtimeMs, onDisk.size);
     const cachedEntry = LOCAL_USAGE_CACHE.get(cacheKey);
     const cached = readCached(cachedEntry);
     if (cached) {

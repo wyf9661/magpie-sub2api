@@ -267,15 +267,6 @@ function credentialsChanged(before, after) {
     .some((field) => JSON.stringify(meta(before, field)) !== JSON.stringify(meta(after, field)))
 }
 
-async function saveRotatedCredentials(auth, source, save) {
-  if (!source) return auth
-  const updated = credentialUpdate(auth, source)
-  if (credentialsChanged(auth, updated)) {
-    try { await save?.(updated) } catch {}
-  }
-  return updated
-}
-
 async function runPanelSync(auth, opts) {
   let rotated = null, rotatedBase = null, rotatedSaved = false, list
   const persistRotation = async (updated, base) => {
