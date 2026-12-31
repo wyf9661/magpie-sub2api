@@ -290,12 +290,13 @@ test('provider.models fetches /v1/models with the model key and builds per-accou
   const q = mockFetch(list([
     { id: 'claude-synthetic', name: 'Claude synthetic', context_length: 123456, max_output_tokens: 4096 },
     { id: 'gpt-synthetic', context_length: '999999', max_tokens: null },
+    { id: 'window-only', context_window: 500000 },
     { id: '__proto__' }, { id: 'constructor' }, { id: 'prototype' }, { id: '' }, {},
   ]));
   try {
     const models = await value.provider.models({ models: { stale: { name: 'stale' } } }, { auth });
     assert.equal(Object.getPrototypeOf(models), null);
-    assert.deepEqual(Object.keys(models).sort(), ['claude-synthetic', 'gpt-synthetic']);
+    assert.deepEqual(Object.keys(models).sort(), ['claude-synthetic', 'gpt-synthetic', 'window-only']);
     const claude = models['claude-synthetic'];
     assert.equal(claude.id, 'claude-synthetic');
     assert.equal(claude.api.url, `${SITE}/v1`);
@@ -307,7 +308,8 @@ test('provider.models fetches /v1/models with the model key and builds per-accou
     assert.equal(claude.tool_call, true);
     assert.equal(claude.reasoning, true);
     assert.equal(claude.cost, undefined);
-    assert.deepEqual(models['gpt-synthetic'].limit, { context: 200000, output: 8192 });
+    assert.equal(models['gpt-synthetic'].limit, undefined);
+    assert.deepEqual(models['window-only'].limit, { context: 500000 });
     assert.equal(q.calls.length, 1);
     assert.equal(String(q.calls[0].input), `${SITE}/v1/models`);
     assert.equal(q.calls[0].init.headers.authorization, `Bearer ${MODEL_KEY}`);
@@ -461,8 +463,8 @@ test('provider.models merges every saved key and namespaces models whose groups 
     assert.equal(sharedMessages.name, 'Shared Model · 分组 Group One');
     assert.equal(sharedResponses.name, 'Shared Model · 分组 Group Two');
     assert.notEqual(sharedMessages.name, sharedResponses.name);
-    assert.equal(sharedMessages.limit.context, 200000);
-    assert.equal(sharedResponses.limit.context, 222222);
+    assert.deepEqual(sharedMessages.limit, { output: 4096 });
+    assert.deepEqual(sharedResponses.limit, { context: 222222 });
     assert.equal(q.calls.length, 2);
     const keys = q.calls.map((call) => call.init.headers.authorization).sort();
     assert.deepEqual(keys, [`Bearer ${MODEL_KEY}`, `Bearer ${MODEL_KEY_TWO}`].sort());
@@ -1007,6 +1009,37 @@ test('merged model limits stay within the smallest window across groups', async 
     const models = await value.provider.models({}, { auth });
     assert.equal(models['shared-model'].limit.context, 128000);
   } finally { q.restore(); }
+});
+
+test('merged models without a reported window leave limits unset for Magpie catalog fallback', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, protocol: 'auto', preferredGroups: ['公益', '稳定'],
+      apiKeys: [
+        { id: 11, key: MODEL_KEY, platform: 'openai', groupId: 8, groupName: '稳定', unlimited: true, remaining: 0, active: true },
+        { id: 22, key: MODEL_KEY_TWO, platform: 'openai', groupId: 14, groupName: '公益', unlimited: true, remaining: 0 }
+      ]
+    }
+  };
+  const q = mockFetch(
+    list([{ id: 'shared-model', name: 'Shared Model' }]),
+    list([{ id: 'shared-model', name: 'Shared Model', context_length: 128000, max_output_tokens: 16384 }])
+  );
+  try {
+    const models = await value.provider.models({}, { auth });
+    assert.deepEqual(models['shared-model'].limit, { context: 128000, output: 16384 });
+  } finally { q.restore(); }
+
+  const q2 = mockFetch(
+    list([{ id: 'shared-model', name: 'Shared Model', context_length: 'unknown' }]),
+    list([{ id: 'shared-model', name: 'Shared Model' }])
+  );
+  try {
+    const models = await value.provider.models({}, { auth });
+    assert.equal(models['shared-model'].limit, undefined);
+  } finally { q2.restore(); }
 });
 
 test('direct sign-in uses a configurable same-origin model path and keeps panel secrets out', async () => {

@@ -1,5 +1,4 @@
 export const MODEL_DEFAULTS = {
-  limit: { context: 200000, output: 8192 },
   tool_call: true,
   reasoning: true,
 }
@@ -122,13 +121,13 @@ function buildCatalog(sources, options = {}) {
   const addModel = (exposedId, apiId, upstreamId, item, npm, keyIds, displayName) => {
     if (used.has(exposedId) || BLOCKED_IDS.has(exposedId)) return
     used.add(exposedId)
+    const limit = {}
+    if (positive(item.context)) limit.context = item.context
+    if (positive(item.output)) limit.output = item.output
     const model = {
       id: exposedId,
       name: displayName,
-      limit: {
-        context: positive(item.context) ? item.context : MODEL_DEFAULTS.limit.context,
-        output: positive(item.output) ? item.output : MODEL_DEFAULTS.limit.output,
-      },
+      ...(Object.keys(limit).length ? { limit } : {}),
       capabilities: {
         temperature: true,
         toolcall: true,
@@ -174,13 +173,17 @@ function buildCatalog(sources, options = {}) {
         for (const id of entry.keyIds) if (!keyIds.includes(id)) keyIds.push(id)
       }
       if (!item) continue
-      // Keep the smallest window any candidate group offers: a request too
+      // Keep the smallest window any candidate group reports: a request too
       // large for the preferred group would fail there before failing over.
-      item = {
-        ...item,
-        context: Math.min(...items.map((entryItem) => positive(entryItem.context) ? entryItem.context : MODEL_DEFAULTS.limit.context)),
-        output: Math.min(...items.map((entryItem) => positive(entryItem.output) ? entryItem.output : MODEL_DEFAULTS.limit.output)),
-      }
+      // Groups that report no window stay unknown so Magpie can fall back to
+      // models.dev instead of pinning them to an invented default.
+      const knownContexts = items.map((entryItem) => entryItem.context).filter(positive)
+      const knownOutputs = items.map((entryItem) => entryItem.output).filter(positive)
+      item = { ...item }
+      if (knownContexts.length) item.context = Math.min(...knownContexts)
+      else delete item.context
+      if (knownOutputs.length) item.output = Math.min(...knownOutputs)
+      else delete item.output
       addModel(upstreamId, upstreamId, upstreamId, item, entries[0].npm, keyIds, item.name)
       const legacyPrefix = `${upstreamId}${MARKER}`
       for (const legacyId of legacyIds) {
