@@ -200,6 +200,8 @@ test('auth method asks for the site display name and preserves it through provid
   const prompt = method.prompts.find((item) => item.key === 'siteName');
   const rejected = prompt.validate('x'.repeat(121));
   assert.match(rejected, /120/);
+  assert.equal(prompt.validate(EMAIL), undefined);
+  assert.equal(method.prompts.find((item) => item.key === 'email').validate(EMAIL), undefined);
 });
 
 test('authorize logs in then auto-selects an owned key and returns the model key without saving', async () => {

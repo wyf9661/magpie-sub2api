@@ -1228,6 +1228,115 @@ test('re-login prompts show current site endpoints and keep them when left blank
   assert.match(direct.modelsPath.message, /留空保持不变/);
 });
 
+test('a login email in the site-name field preserves the existing site label', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-site-name-email-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test';
+  await sitePolicyFixture(directory, site);
+  const hook = await site00({ directory });
+  await withFetch(async url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/v1/auth/login') return json({ access_token: 'access-three', refresh_token: 'refresh-three', expires_in: 3600,
+      user: { id: 3, email: 'three@example.test' } });
+    if (path === '/api/v1/keys') return json({ page: 1, page_size: 100, total: 1, pages: 1,
+      items: [{ id: 3, group_id: 3, status: 'active', key: 'key-three', quota: 0, quota_used: 0 }] });
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {
+    const result = await hook.auth.methods[0].authorize({
+      siteName: 'three@example.test', email: 'three@example.test', password: 'password-three',
+      operation: 'read', protocol: 'responses',
+    });
+    assert.equal(result.type, 'success');
+    assert.equal(result.metadata.loginEmail, 'three@example.test');
+    assert.equal(result.metadata.siteName, 'Site One');
+  });
+});
+
+test('a stored login email is not reused as the site display name', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-site-name-stored-email-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test';
+  await sitePolicyFixture(directory, site, {
+    siteName: 'one@example.test', email: 'one@example.test', loginEmail: 'one@example.test',
+  });
+  const hook = await site00({ directory });
+  const config = { provider: {} };
+  await hook.config(config);
+  assert.equal(config.provider.sub2api.name, 'Sub2API · one.example.test');
+});
+
+test('a stored login email is not reused after answering the email prompt', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-site-name-stored-email-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test';
+  await sitePolicyFixture(directory, site, {
+    siteName: 'one@example.test', email: 'one@example.test', loginEmail: 'one@example.test',
+  });
+  const hook = await site00({ directory });
+  const method = hook.auth.methods[0];
+  const inputs = {};
+  let prompt = await method.ask(inputs);
+  assert.equal(prompt.key, 'siteName');
+  inputs.siteName = '';
+  prompt = await method.ask(inputs);
+  assert.equal(prompt.key, 'email');
+  inputs.email = 'one@example.test';
+  prompt = await method.ask(inputs);
+  assert.equal(prompt.key, 'password');
+  inputs.password = 'password-three';
+  inputs.operation = 'read';
+  inputs.protocol = 'responses';
+  await withFetch(async url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/v1/auth/login') return json({ access_token: 'access-three', refresh_token: 'refresh-three', expires_in: 3600,
+      user: { id: 1, email: 'one@example.test' } });
+    if (path === '/api/v1/keys') return json({ page: 1, page_size: 100, total: 1, pages: 1,
+      items: [{ id: 1, group_id: 1, status: 'active', key: 'key-three', quota: 0, quota_used: 0 }] });
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {
+    const result = await method.authorize(inputs);
+    assert.equal(result.type, 'success');
+    assert.equal(result.metadata.loginEmail, 'one@example.test');
+    assert.notEqual(result.metadata.siteName, 'one@example.test');
+  });
+});
+
+test('an email-shaped custom site name that differs from the login email is preserved', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-site-name-custom-email-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test';
+  await sitePolicyFixture(directory, site, { siteName: 'ops@example.test' });
+  const hook = await site00({ directory });
+  const config = { provider: {} };
+  await hook.config(config);
+  assert.equal(config.provider.sub2api.name, 'ops@example.test · one.example.test');
+});
+
+test('direct-key site name may match its account name', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'sub2api-site-name-direct-account-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const site = 'https://one.example.test';
+  await sitePolicyFixture(directory, site);
+  const hook = await site00({ directory });
+  await withFetch(async url => {
+    if (new URL(String(url)).pathname === '/v1/models') return Response.json({ object: 'list', data: [{ id: 'direct-model' }] });
+    throw new Error(`unexpected request: ${url}`);
+  }, async () => {
+    const method = hook.auth.methods.find(item => item.label === 'API Key 直连');
+    const result = await method.authorize({ siteName: 'Work', apiKey: 'direct-key-work', accountName: 'Work', protocol: 'responses', modelsPath: '' });
+    assert.equal(result.type, 'success');
+    assert.equal(result.metadata.siteName, 'Work');
+    assert.equal(result.metadata.accountName, 'Work');
+    await writeFile(join(directory, 'plugin-auth.json'), JSON.stringify({
+      sub2api: { type: 'api', key: result.key, metadata: result.metadata },
+    }));
+    const reloaded = await site00({ directory });
+    const config = { provider: {} };
+    await reloaded.config(config);
+    assert.equal(config.provider.sub2api.name, 'Work · one.example.test');
+  });
+});
+
 test('explicit shared policy fields override inherited site policy on a password sign-in', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'sub2api-policy-explicit-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

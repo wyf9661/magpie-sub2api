@@ -140,7 +140,7 @@ await once(server, 'listening')
 const site = `http://127.0.0.1:${server.address().port}`
 const provider = 'sub2api', account = 'sub2api#kept'
 const auth = { type: 'api', key: modelKeys[0].key, metadata: {
-  site, providerId: provider, protocol: 'responses', email: 'local@example.test',
+  site, providerId: provider, protocol: 'responses', siteName: 'Site One', email: 'local@example.test',
   accessToken: 'test-current', apiKeyId: 1,
   apiKeys: modelKeys.map(({ id, key }) => ({ id, key, groupId: id, groupName: `Group ${id}`,
     platform: 'openai', unlimited: true, remaining: 0, ...(id === 1 ? { active: true } : {}) })) } }
@@ -212,13 +212,22 @@ try {
   // join the same provider id. Same label with different keys stays two
   // accounts; the identical key or user again updates that account in place.
   assert.deepEqual(reloaded.ids, [provider, stable, 'sub2api-add'])
+  const emailSiteLabel = await reloaded.rpc('apiKey', { provider, method: 0,
+    inputs: { siteName: 'local@example.test', email: 'local@example.test', password: 'pw-local', operation: 'read', protocol: 'responses' } })
+  assert.equal(emailSiteLabel.ok, true)
+  const afterEmailSiteLabel = await readAuth()
+  const keptEmailAccount = afterEmailSiteLabel[emailSiteLabel.account]
+  assert.equal(keptEmailAccount.metadata.loginEmail, 'local@example.test')
+  assert.equal(keptEmailAccount.metadata.siteName, 'Site One')
+  assert.equal(emailSiteLabel.account, account)
+
   const panel = (email, password) => ({ site, siteName: '', email, password, operation: 'read', protocol: 'responses' })
   const second = await reloaded.rpc('apiKey', { provider: 'sub2api-add', method: 0, inputs: panel('second@example.test', 'pw-second') })
   assert.equal(second.ok, true)
   assert.equal(second.provider, provider)
   assert.ok((second.account === provider || second.account.startsWith(provider + '#')) && second.account !== account)
   let now = await readAuth()
-  assert.equal(now[account].metadata.accessToken, 'test-current')
+  assert.equal(now[account].metadata.accessToken, 'access-local')
   assert.equal(now[second.account].metadata.loginEmail, 'second@example.test')
   assert.equal(now[second.account].metadata.userId, 2)
   assert.equal(now[second.account].metadata.providerId, provider)
@@ -330,7 +339,7 @@ try {
   await fetchEvents(finalHost, alpha.account, 'direct-model')
   assert.equal(sent[directSent].key, 'Bearer direct-key-alpha')
   const finalSaved = await readAuth()
-  assert.equal(finalSaved[account].metadata.accessToken, 'test-current')
+  assert.equal(finalSaved[account].metadata.accessToken, 'access-local')
   assert.equal(finalSaved[second.account].metadata.loginEmail, 'second@example.test')
   assert.equal(finalSaved[third.account].metadata.loginEmail, 'third@example.test')
   assert.equal(finalSaved[alpha.account].key, 'direct-key-alpha')

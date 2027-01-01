@@ -9,6 +9,20 @@ import { MODEL_DEFAULTS, catalogFromSources } from "./models.mjs"
 
 const LABEL = "Sub2API"
 const SUB2API_ICON = "https://raw.githubusercontent.com/Wei-Shaw/sub2api/07309401b38b37b62a89d184bf4b4094eb3efc71/assets/logo.svg"
+
+function siteNameInput(value) {
+  const name = typeof value === "string" ? value.trim() : ""
+  if (name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) {
+    throw new ApiError("invalid_input", "站点名称无效。", { reason: "invalid_input" })
+  }
+  return name
+}
+
+function siteNameValue(value, identity) {
+  const name = typeof value === "string" ? value.trim() : ""
+  if (!name || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) return ""
+  return typeof identity === "string" && identity.trim().toLowerCase() === name.toLowerCase() ? "" : name
+}
 const SITE_NAME_PROMPT = {
   type: "text", key: "siteName", message: "站点显示名称（可留空，沿用当前名称或使用站点地址）",
   validate: (value) => {
@@ -1422,7 +1436,10 @@ function entrySiteName(entry, providerId = entry?.providerId) {
   const records = Array.isArray(entry?.records) ? entry.records : []
   const canonical = records.filter((item) => isCanonicalRecord(item, providerId))
   const list = canonical.length ? canonical : records
-  return list.map(({ record }) => meta(record, "siteName")).find(nonEmpty) || ""
+  return list.map(({ record }) => isDirectAuth(record)
+    ? meta(record, "siteName")
+    : siteNameValue(meta(record, "siteName"), meta(record, "loginEmail") || meta(record, "email")))
+    .find(nonEmpty) || ""
 }
 
 function resolveSiteForSlot(value, fixedSite) {
@@ -1615,10 +1632,7 @@ async function server(input, options = {}, slot = 0) {
               inputs = structuredClone(inputs)
               const start = await beginSignIn(inputs?.site)
               const { site } = start
-              const siteName = String(inputs?.siteName ?? "").trim()
-              if (siteName.length > 120 || /[\u0000-\u001f\u007f]/.test(siteName)) {
-                throw new ApiError("invalid_input", "站点名称无效。", { reason: "invalid_input" })
-              }
+              const siteName = siteNameValue(siteNameInput(inputs?.siteName), inputs?.email)
               if (operationChoice(inputs?.operation) !== "read") return { type: "failed", error: "Only read-only API key synchronization is supported." }
               const protocol = protocolChoice(inputs?.protocol)
               const auth = await login(site, inputs?.email, inputs?.password, { signal })
@@ -1676,10 +1690,7 @@ async function server(input, options = {}, slot = 0) {
               auth.metadata.email = email
               if (user.id !== undefined && user.id !== null) auth.metadata.userId = user.id
               if (nonEmpty(user.username)) auth.metadata.username = user.username
-              const siteName = String(inputs?.siteName ?? "").trim()
-              if (siteName.length > 120 || /[\u0000-\u001f\u007f]/.test(siteName)) {
-                throw new ApiError("invalid_input", "站点名称无效。", { reason: "invalid_input" })
-              }
+              const siteName = siteNameValue(siteNameInput(inputs?.siteName), auth.metadata?.loginEmail || auth.metadata?.email)
               const chosenName = siteName || start.name
               if (chosenName) auth.metadata.siteName = chosenName
               else delete auth.metadata.siteName
@@ -1717,9 +1728,9 @@ async function server(input, options = {}, slot = 0) {
               if (!secret || /\s|[*<>]/.test(secret) || /\.{3,}|…/.test(secret)) {
                 throw new ApiError("invalid_input", "API Key 无效。", { reason: "invalid_input" })
               }
-              const siteName = String(inputs?.siteName ?? "").trim()
+              const siteName = siteNameInput(inputs?.siteName)
               const accountName = String(inputs?.accountName ?? "").trim()
-              if ([siteName, accountName].some(value => value.length > 120 || /[\u0000-\u001f\u007f]/.test(value))) {
+              if (accountName.length > 120 || /[\u0000-\u001f\u007f]/.test(accountName)) {
                 throw new ApiError("invalid_input", "显示名称无效。", { reason: "invalid_input" })
               }
               const customModels = String(inputs?.modelsPath ?? "").trim()
