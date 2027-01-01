@@ -1,6 +1,6 @@
 {
   "name": "magpie-sub2api",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Sub2API account-level provider for Magpie: access-token sign-in, wallet balance, all API keys and group-aware model routing",
   "type": "module",
   "main": "./site-plugins.mjs",
