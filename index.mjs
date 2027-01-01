@@ -5,7 +5,7 @@ import {
   ApiError, ID, MAX_SAVED_KEYS, apiBase, authenticatedRequest, checkinOnce, isKeyOnlyAuth, login, meta,
   normalizeEndpointPath, normalizeSite, readKeyList, request, savedApiKeys, savedKeyRecords, sessionState, usageOnce,
 } from "./internal.mjs"
-import { MODEL_DEFAULTS, catalogFromSources } from "./models.mjs"
+import { MODEL_DEFAULTS, catalogFromSources, modelPricesFromBilling, modelPricingSnapshotFromBilling } from "./models.mjs"
 
 const LABEL = "Sub2API"
 const SUB2API_ICON = "https://raw.githubusercontent.com/Wei-Shaw/sub2api/07309401b38b37b62a89d184bf4b4094eb3efc71/assets/logo.svg"
@@ -57,6 +57,7 @@ const DIRECT_PROMPTS = [
   { type: "text", key: "modelsPath", message: "模型发现 URL/路径（可留空使用默认 /v1/models）" },
 ]
 const ROUTE_CACHE_LIMIT = 32
+const PRICING_MODEL_BATCH = 64
 const routeCache = new Map()
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
@@ -703,6 +704,47 @@ async function discoverModelSources(site, keys, protocol, opts = {}) {
   }
   await Promise.all(Array.from({ length: Math.min(4, usable.length) }, worker))
   return { sources, complete: failures === 0 }
+}
+
+async function discoverModelPricing(site, sources, keys, opts = {}) {
+  const priced = sources.map((source) => ({ ...source, pricingKnown: false }))
+  const byId = new Map(keys.map((key) => [String(key.id), key]))
+  let index = 0
+  const timeout = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(15_000) : undefined
+  const signal = timeout && opts.signal ? AbortSignal.any([opts.signal, timeout]) : opts.signal ?? timeout
+  const worker = async () => {
+    for (;;) {
+      const current = index++
+      if (current >= sources.length) return
+      const source = sources[current]
+      const key = byId.get(String(source.keyId))
+      if (!key || !Array.isArray(source.items) || source.items.length === 0) continue
+      const modelIds = [...new Set(source.items
+        .map((item) => typeof item?.id === "string" ? item.id.trim() : "")
+        .filter((id) => id.length > 0 && id.length <= 160 && /^[A-Za-z0-9._:/@+-]+$/.test(id)))]
+      if (!modelIds.length) continue
+      try {
+        const prices = Object.create(null)
+        let rate, complete = true
+        for (let start = 0; start < modelIds.length; start += PRICING_MODEL_BATCH) {
+          const batch = modelIds.slice(start, start + PRICING_MODEL_BATCH)
+          const info = await request(site, "/v1/sub2api/billing", {
+            token: key.key, query: { include: "model_pricing", models: batch.join(",") }, allowBare: true,
+            signal, timeoutMs: 8_000,
+          })
+          const snapshot = modelPricingSnapshotFromBilling(info)
+          if (!snapshot || (rate !== undefined && snapshot.rate !== rate)) { complete = false; break }
+          rate ??= snapshot.rate
+          Object.assign(prices, snapshot.prices)
+        }
+        if (complete) priced[current] = { ...source, pricingKnown: true, prices }
+      } catch (error) {
+        if (opts.signal?.aborted) throw error
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, sources.length) }, worker))
+  return priced
 }
 
 async function buildModelRoutes(site, keys, protocol, opts = {}) {
@@ -1861,8 +1903,9 @@ async function server(input, options = {}, slot = 0) {
           })
           if (!discovery.complete || !discovery.sources.length) throw new Error("model discovery incomplete")
           const sources = discovery.sources
+          const pricedSources = await discoverModelPricing(site, sources, keys, { signal })
           const legacyIds = await providerKeptModelIds(directory, providerId)
-          const catalog = catalogFromSources(sources, {
+          const catalog = catalogFromSources(pricedSources, {
             apiUrl: apiBase(site), groupPreference: preferredGroupsOf(effectiveAuth), legacyIds,
           })
           // A successful, valid empty catalog is authoritative. A non-empty
@@ -1890,7 +1933,7 @@ export default async function Sub2APIPlugin(input, options) {
 export const _internal = {
   protocolChoice, operationChoice, protocolNpm, protocolForAuth, protocolFromUrl,
   modelRequest, runModelRequest, selectRouteForRequest, parseNamespacedApiId,
-  savedApiKeys, catalogFromSources, safeMessage, MODEL_DEFAULTS,
+  savedApiKeys, catalogFromSources, modelPricesFromBilling, safeMessage, MODEL_DEFAULTS,
   normalizeResponsesRequest, siteRegistry, siteAtSlot, ownPluginSpec, server,
   authAliasMatches, authIdentityOf, identityMatches, readMigrationJournal, updateMigrationJournal,
 }

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as pluginModule from '../index.mjs';
 import { _internal as pluginInternals } from '../index.mjs';
-import { MODEL_DEFAULTS } from '../models.mjs';
+import { MODEL_DEFAULTS, modelPricesFromBilling } from '../models.mjs';
 
 const ID = 'sub2api';
 const SITE = 'https://api.example.test';
@@ -31,6 +31,16 @@ function list(data) {
     status: 200,
     headers: { 'content-type': 'application/json' }
   });
+}
+
+function billingResponse(rate, ids) {
+  const models = Object.fromEntries(ids.map(id => [id, {
+    mode: 'token', bands: [{ through_context: null, token_prices: { default: { input: 0.000002, output: 0.00001 } } }],
+  }]));
+  return new Response(JSON.stringify({
+    object: 'sub2api.key_billing', schema_version: 1, effective_rate_multiplier: rate,
+    model_pricing: { version: 1, currency: 'USD', models },
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
 function authData() {
@@ -63,17 +73,25 @@ function keysEnvelope(items) {
 
 function mockFetch(...items) {
   const original = globalThis.fetch;
-  const calls = [];
+  const calls = [], billingCalls = [], billingItems = [];
   globalThis.fetch = async (input, init = {}) => {
-    calls.push({ input, init });
-    if (!items.length) throw new Error('unexpected fetch');
-    const item = items.shift();
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const isBilling = url.pathname.endsWith('/v1/sub2api/billing');
+    const call = { input, init };
+    if (isBilling) billingCalls.push(call); else calls.push(call);
+    const queue = isBilling ? billingItems : items;
+    if (!queue.length) {
+      if (isBilling) return new Response('unsupported', { status: 404 });
+      throw new Error('unexpected fetch');
+    }
+    const item = queue.shift();
     if (item instanceof Error) throw item;
     if (typeof item === 'function') return item(input, init);
     return item;
   };
   return {
-    calls,
+    calls, billingCalls,
+    billing(...responses) { billingItems.push(...responses); },
     restore() { globalThis.fetch = original; }
   };
 }
@@ -106,6 +124,74 @@ test('merged same-protocol models expose legacy namespaced ids only for recorded
   ], { apiUrl: 'https://api.example.test/v1', legacyIds: [aliasId] });
   assert.equal(vanishedGroup.models[aliasId], undefined);
   assert.equal(vanishedGroup.routes[aliasId], undefined);
+});
+
+test('Sub2API billing quotes are multiplied into exact per-million token prices', () => {
+  const info = {
+    object: 'sub2api.key_billing', schema_version: 1, effective_rate_multiplier: 0.01,
+    model_pricing: { version: 1, currency: 'USD', models: {
+      'gpt-6.3-astra': { mode: 'token', bands: [
+        { through_context: 272000, token_prices: { default: {
+          input: 0.000002, output: 0.00001, cache_read: 0.0000001, cache_write: 0.0000025,
+        } } },
+        { through_context: null, token_prices: { default: {
+          input: 0.000004, output: 0.00002, cache_read: 0.0000002, cache_write: 0.000005,
+        } } },
+      ] },
+    } },
+  };
+  const prices = modelPricesFromBilling(info);
+  const price = prices['gpt-6.3-astra'];
+  assert.equal(price.input, 0.02);
+  assert.equal(price.output, 0.1);
+  assert.equal(price.cache.read, 0.001);
+  assert.equal(price.cache.write, 0.025);
+  assert.equal(price.tiers[0].above, 272000);
+  assert.equal(price.tiers[0].input, 0.04);
+  const cost = (8347 * price.input + 2465 * price.output + 53504 * price.cache.read) / 1_000_000;
+  assert.equal(cost, 0.000466944);
+});
+
+test('Sub2API billing parser rejects unsupported or mismatched price contracts', () => {
+  const base = {
+    object: 'sub2api.key_billing', schema_version: 1, resolved_rate_multiplier: 0.5,
+    applied_peak_multiplier: 2, peak_rate_enabled: true,
+    model_pricing: { version: 1, currency: 'USD', models: {
+      simple: { mode: 'token', bands: [{ through_context: null, token_prices: { default: { input: 1, output: 2 } } }] },
+      timed: { mode: 'token', time_pricing: { periods: [] }, bands: [{ through_context: null, token_prices: { default: { input: 1, output: 2 } } }] },
+      serviceTier: { mode: 'token', bands: [{ through_context: null, token_prices: {
+        default: { input: 1, output: 2 }, priority: { input: 2, output: 3 },
+      } }] },
+      malformed: { mode: 'token', bands: [null] },
+      perRequest: { mode: 'per_request', bands: [{ through_context: null, request_price: 0.01 }] },
+    } },
+  };
+  const prices = modelPricesFromBilling(base);
+  assert.equal(prices.simple.input, 1_000_000);
+  assert.equal(prices.timed, undefined);
+  assert.equal(prices.serviceTier, undefined);
+  assert.equal(prices.malformed, undefined);
+  assert.equal(prices.perRequest, undefined);
+  assert.equal(modelPricesFromBilling({ ...base, schema_version: 2 }), null);
+  assert.equal(modelPricesFromBilling({ ...base, model_pricing: { ...base.model_pricing, currency: 'CNY' } }), null);
+});
+
+test('catalog pricing is authoritative only when all model-serving groups agree', () => {
+  const base = { input: 0.02, output: 0.1, cache: { read: 0.001, write: 0.025 } };
+  const sources = [1, 2].map((groupId) => ({
+    groupId, groupName: `Group ${groupId}`, npm: '@ai-sdk/openai', keyId: groupId,
+    pricingKnown: true, prices: { shared: base }, items: [{ id: 'shared' }],
+  }));
+  const agreed = pluginInternals.catalogFromSources(sources);
+  assert.deepEqual(agreed.models.shared.cost, base);
+  assert.equal(agreed.models.shared.costOverridesCatalog, true);
+
+  const mixed = pluginInternals.catalogFromSources([
+    ...sources.slice(0, 1),
+    { ...sources[1], prices: { shared: { ...base, input: 0.04 } } },
+  ]);
+  assert.equal(mixed.models.shared.cost, undefined);
+  assert.equal(mixed.models.shared.costOverridesCatalog, undefined);
 });
 
 test('index exports only the default factory and a non-callable _internal helper object', () => {
@@ -316,6 +402,82 @@ test('provider.models fetches /v1/models with the model key and builds per-accou
     assert.equal(String(q.calls[0].input), `${SITE}/v1/models`);
     assert.equal(q.calls[0].init.headers.authorization, `Bearer ${MODEL_KEY}`);
   } finally { q.restore(); }
+});
+
+test('provider.models applies an upstream API-key tariff and effective group multiplier', async () => {
+  const { value } = await hooks();
+  const auth = {
+    type: 'api', key: MODEL_KEY,
+    metadata: {
+      site: SITE, apiKeyId: 11,
+      apiKeys: [{ id: 11, key: MODEL_KEY, usable: true, unlimited: true, groupId: 3, groupName: 'standard' }],
+    },
+  };
+  const q = mockFetch(list([{ id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' }]));
+  q.billing(new Response(JSON.stringify({
+    object: 'sub2api.key_billing', schema_version: 1, effective_rate_multiplier: 0.01,
+    model_pricing: { version: 1, currency: 'USD', models: {
+      'gpt-6.3-astra': { mode: 'token', bands: [{ through_context: null, token_prices: { default: {
+        input: 0.000002, output: 0.00001, cache_read: 0.0000001, cache_write: 0.0000025,
+      } } }] },
+    } },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+  try {
+    const models = await value.provider.models({}, { auth });
+    const model = models['gpt-6.3-astra'];
+    assert.equal(model.cost.input, 0.02);
+    assert.equal(model.cost.output, 0.1);
+    assert.equal(model.cost.cache.read, 0.001);
+    assert.equal(model.costOverridesCatalog, true);
+    assert.equal(q.calls.length, 1);
+    assert.equal(q.billingCalls.length, 1);
+    assert.equal(new URL(q.billingCalls[0].input).pathname, '/v1/sub2api/billing');
+    assert.equal(new URL(q.billingCalls[0].input).searchParams.get('include'), 'model_pricing');
+    assert.equal(new URL(q.billingCalls[0].input).searchParams.get('models'), 'gpt-6.3-astra');
+    assert.equal(q.billingCalls[0].init.headers.authorization, `Bearer ${MODEL_KEY}`);
+  } finally { q.restore(); }
+});
+
+test('API Key direct accounts read pricing with the model Key without panel credentials', async () => {
+  const { value } = await hooks();
+  const auth = { type: 'api', key: MODEL_KEY, metadata: { site: SITE, authMode: 'api-key' } };
+  const q = mockFetch(list([{ id: 'direct-model', name: 'Direct Model' }]));
+  q.billing(new Response(JSON.stringify({
+    object: 'sub2api.key_billing', schema_version: 1, effective_rate_multiplier: 0.25,
+    model_pricing: { version: 1, currency: 'USD', models: {
+      'direct-model': { mode: 'token', bands: [{ through_context: null, token_prices: { default: { input: 0.000004, output: 0.00002 } } }] },
+    } },
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+  try {
+    const models = await value.provider.models({}, { auth });
+    assert.equal(models['direct-model'].cost.input, 1);
+    assert.equal(models['direct-model'].cost.output, 5);
+    assert.equal(q.billingCalls.length, 1);
+    assert.equal(q.billingCalls[0].init.headers.authorization, `Bearer ${MODEL_KEY}`);
+  } finally { q.restore(); }
+});
+
+test('provider.models batches pricing at the upstream limit and rejects mixed-rate snapshots', async () => {
+  const { value } = await hooks();
+  const ids = Array.from({ length: 65 }, (_, i) => `model-${i}`);
+  const auth = { type: 'api', key: MODEL_KEY, metadata: { site: SITE } };
+  const q = mockFetch(list(ids.map(id => ({ id }))));
+  q.billing(billingResponse(0.01, ids.slice(0, 64)), billingResponse(0.01, ids.slice(64)));
+  try {
+    const models = await value.provider.models({}, { auth });
+    assert.equal(models['model-0'].cost.input, 0.02);
+    assert.equal(models['model-64'].cost.input, 0.02);
+    const batches = q.billingCalls.map(call => new URL(call.input).searchParams.get('models').split(','));
+    assert.deepEqual(batches.map(batch => batch.length), [64, 1]);
+  } finally { q.restore(); }
+
+  const mixed = mockFetch(list(ids.map(id => ({ id }))));
+  mixed.billing(billingResponse(0.01, ids.slice(0, 64)), billingResponse(0.02, ids.slice(64)));
+  try {
+    const models = await value.provider.models({}, { auth });
+    assert.equal(models['model-0'].cost, undefined);
+    assert.equal(models['model-64'].cost, undefined);
+  } finally { mixed.restore(); }
 });
 
 test('provider.models rejects wrong envelopes and fetch failures instead of advertising fallbacks', async () => {

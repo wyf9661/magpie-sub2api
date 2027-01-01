@@ -5,7 +5,92 @@ export const MODEL_DEFAULTS = {
 
 const BLOCKED_IDS = new Set(["__proto__", "constructor", "prototype"])
 const positive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0
+const nonNegative = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0
 const MARKER = "@sub2api:"
+
+function effectiveBillingRate(info) {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return null
+  if (Object.hasOwn(info, "effective_rate_multiplier")) {
+    return nonNegative(info.effective_rate_multiplier) ? info.effective_rate_multiplier : null
+  }
+  if (!nonNegative(info.resolved_rate_multiplier)) return null
+  if (info.peak_rate_enabled === true && !nonNegative(info.applied_peak_multiplier)) return null
+  const peak = info.peak_rate_enabled === true ? info.applied_peak_multiplier : 1
+  const rate = info.resolved_rate_multiplier * peak
+  return nonNegative(rate) ? rate : null
+}
+
+function hasEffortRates(band) {
+  const rates = band?.effort_rates
+  return rates !== undefined && rates !== null &&
+    (typeof rates !== "object" || Array.isArray(rates) || Object.keys(rates).length > 0)
+}
+
+function priceBandOf(band, rate) {
+  const tokenPrices = band?.token_prices
+  if (!tokenPrices || typeof tokenPrices !== "object" || Array.isArray(tokenPrices) ||
+      Object.keys(tokenPrices).some((key) => key !== "default")) return null
+  const unit = tokenPrices.default
+  if (!unit || typeof unit !== "object" || Array.isArray(unit)) return null
+  const allowed = new Set(["input", "output", "cache_read", "cache_write", "cache_write_1h"])
+  if (Object.keys(unit).some((key) => !allowed.has(key))) return null
+  if (!nonNegative(unit.input) || !nonNegative(unit.output)) return null
+  for (const key of ["cache_read", "cache_write", "cache_write_1h"]) {
+    if (unit[key] !== undefined && !nonNegative(unit[key])) return null
+  }
+  const perMillion = (value) => value * 1_000_000 * rate
+  const cache = {
+    read: perMillion(unit.cache_read ?? 0),
+    write: perMillion(unit.cache_write ?? 0),
+  }
+  if (unit.cache_write_1h !== undefined) cache.write1h = perMillion(unit.cache_write_1h)
+  const values = [perMillion(unit.input), perMillion(unit.output), cache.read, cache.write, cache.write1h ?? 0]
+  if (values.some((value) => !nonNegative(value))) return null
+  return { input: values[0], output: values[1], cache }
+}
+
+// modelPricingSnapshotFromBilling returns only token tariffs the Magpie
+// plugin model contract can represent. Unsupported time, effort, or service-
+// tier pricing is deliberately left to Magpie's existing catalog fallback.
+export function modelPricingSnapshotFromBilling(info) {
+  const catalog = info?.model_pricing
+  const rate = effectiveBillingRate(info)
+  if (info?.object !== "sub2api.key_billing" || info.schema_version !== 1 ||
+      !catalog || catalog.version !== 1 || catalog.currency !== "USD" ||
+      !catalog.models || typeof catalog.models !== "object" || Array.isArray(catalog.models) || rate === null) return null
+  const prices = Object.create(null)
+  for (const [id, model] of Object.entries(catalog.models)) {
+    if (!id || model?.mode !== "token" || model.time_pricing || model.forced_tier || model.valid_before ||
+        !Array.isArray(model.bands) || model.bands.length === 0 || model.bands.length > 32 ||
+        model.bands.some(hasEffortRates)) continue
+    let previous = -1, valid = true
+    const tiers = []
+    let base
+    for (let i = 0; i < model.bands.length; i++) {
+      const band = model.bands[i]
+      const through = band?.through_context
+      if (i === model.bands.length - 1 ? through !== null : !Number.isInteger(through) || through <= previous) {
+        valid = false
+        break
+      }
+      const price = priceBandOf(band, rate)
+      if (!price) { valid = false; break }
+      if (i === 0) base = price
+      else tiers.push({ above: previous, input: price.input, output: price.output,
+        cache_read: price.cache.read, cache_write: price.cache.write,
+        ...(price.cache.write1h !== undefined && { cache_write_1h: price.cache.write1h }) })
+      if (through !== null) previous = through
+    }
+    if (!valid || !base) continue
+    if (tiers.length) base.tiers = tiers
+    prices[id] = base
+  }
+  return { rate, prices }
+}
+
+export function modelPricesFromBilling(info) {
+  return modelPricingSnapshotFromBilling(info)?.prices ?? null
+}
 
 function encodeId(value) {
   return encodeURIComponent(String(value))
@@ -100,11 +185,17 @@ function buildCatalog(sources, options = {}) {
           npm: source.npm,
           item: null,
           keyIds: new Set(),
+          prices: new Map(),
         })
       }
       const entry = byGroup.get(token)
       if (!entry.groupName) entry.groupName = labelText(source.groupName)
       entry.item = mergeItem(entry.item, item)
+      if (!entry.prices.has(item.id)) entry.prices.set(item.id, [])
+      const sourcePrice = source.pricingKnown === true
+        ? (source.prices && source.prices[item.id] ? source.prices[item.id] : null)
+        : undefined
+      entry.prices.get(item.id).push(sourcePrice)
       if (typeof source.keyId === "number" || typeof source.keyId === "string") entry.keyIds.add(String(source.keyId))
     }
   }
@@ -118,7 +209,7 @@ function buildCatalog(sources, options = {}) {
   const models = Object.create(null)
   const routes = Object.create(null)
 
-  const addModel = (exposedId, apiId, upstreamId, item, npm, keyIds, displayName) => {
+  const addModel = (exposedId, apiId, upstreamId, item, npm, keyIds, displayName, cost) => {
     if (used.has(exposedId) || BLOCKED_IDS.has(exposedId)) return
     used.add(exposedId)
     const limit = {}
@@ -138,6 +229,10 @@ function buildCatalog(sources, options = {}) {
       tool_call: true,
       reasoning: true,
     }
+    if (cost) {
+      model.cost = cost
+      model.costOverridesCatalog = true
+    }
     if (typeof options.apiUrl === "string" && options.apiUrl) {
       model.api = { id: apiId, url: options.apiUrl, npm }
     }
@@ -146,6 +241,13 @@ function buildCatalog(sources, options = {}) {
       value: { id: upstreamId, npm, keys: keyIds },
       enumerable: true, configurable: true, writable: true,
     })
+  }
+
+  const agreedPrice = (entries, modelId) => {
+    const claims = entries.flatMap((entry) => entry.prices.get(modelId) ?? [])
+    if (!claims.length || claims.some((claim) => !claim)) return undefined
+    const first = claims[0]
+    return claims.every((claim) => JSON.stringify(claim) === JSON.stringify(first)) ? first : undefined
   }
 
   for (const upstreamId of upstreamIds) {
@@ -184,7 +286,7 @@ function buildCatalog(sources, options = {}) {
       else delete item.context
       if (knownOutputs.length) item.output = Math.min(...knownOutputs)
       else delete item.output
-      addModel(upstreamId, upstreamId, upstreamId, item, entries[0].npm, keyIds, item.name)
+      addModel(upstreamId, upstreamId, upstreamId, item, entries[0].npm, keyIds, item.name, agreedPrice(entries, upstreamId))
       const legacyPrefix = `${upstreamId}${MARKER}`
       for (const legacyId of legacyIds) {
         if (typeof legacyId !== "string" || !legacyId.startsWith(legacyPrefix)) continue
@@ -198,7 +300,7 @@ function buildCatalog(sources, options = {}) {
         })
         if (!matchingEntry) continue
         const displayName = `${matchingEntry.item.name} · ${groupLabel(matchingEntry)}`
-        addModel(legacyId, legacyId, upstreamId, matchingEntry.item, matchingEntry.npm, keyIds, displayName)
+        addModel(legacyId, legacyId, upstreamId, matchingEntry.item, matchingEntry.npm, keyIds, displayName, agreedPrice(entries, upstreamId))
       }
       continue
     }
@@ -209,7 +311,7 @@ function buildCatalog(sources, options = {}) {
       const apiId = `${upstreamId}${MARKER}${apiToken}`
       const item = entry.item
       const displayName = `${item.name} \u00b7 ${groupLabel(entry)}`
-      addModel(apiId, apiId, upstreamId, item, entry.npm, entry.keyIds, displayName)
+      addModel(apiId, apiId, upstreamId, item, entry.npm, entry.keyIds, displayName, agreedPrice([entry], upstreamId))
     }
   }
 

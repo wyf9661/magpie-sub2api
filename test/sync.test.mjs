@@ -77,6 +77,8 @@ function mockFetch(...items) {
   const original = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname.endsWith('/v1/sub2api/billing')) return new Response('unsupported', { status: 404 });
     calls.push({ input, init });
     if (!items.length) throw new Error('unexpected fetch');
     const item = items.shift();

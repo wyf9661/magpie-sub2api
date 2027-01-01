@@ -133,7 +133,10 @@ function querySuffix(query) {
   for (const [key, value] of Object.entries(query)) {
     const numeric = typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
     const textual = typeof value === 'string' && value.length <= 80 && /^[A-Za-z0-9._:-]+$/.test(value);
-    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || (!numeric && !textual)) {
+    const modelList = key === 'models' && typeof value === 'string' && value.length <= 64 * 161 &&
+      value.split(',').length <= 64 && value.split(',').every((model) =>
+        model.length > 0 && model.length <= 160 && /^[A-Za-z0-9._:/@+-]+$/.test(model));
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || (!numeric && !textual && !modelList)) {
       throw new ApiError('invalid_query', 'The request query is invalid.', { reason: 'invalid_query' });
     }
     params.set(key, String(value));
